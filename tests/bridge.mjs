@@ -133,7 +133,8 @@ if (process.argv.includes('--crops') && path.basename(file) === '演示 示例.p
       [1, 2],
     )
     assert.match(batch.notes[0].quote, /Overview/)
-    for (const n of batch.notes) {
+    assert.ok(!batch.notes[0].screenshot)
+    for (const n of batch.notes.filter(n=>n.screenshot)) {
       const png = await readFile(path.join(path.dirname(manifest), n.screenshot))
       assert.equal(png.toString('ascii', 1, 4), 'PNG')
       assert.ok(png.readUInt32BE(16) > 100 && png.readUInt32BE(20) > 20)

@@ -2,7 +2,9 @@ export const markup = `<header>
   <span id="filename">打开文档</span>
   <button id="choose" title="选择工作区文档" hidden><i data-i="down"></i></button>
   <div class="tools">
+    <button id="renderer" title="切换预览模式" aria-haspopup="dialog" hidden></button>
     <button id="dock" hidden title="在右侧栏打开" aria-label="在右侧栏打开"><i data-i="dock"></i></button>
+    <button id="find" title="查找正文 (Ctrl / ⌘ + F)" aria-label="查找正文"><i data-i="search"></i></button>
     <button id="reload" title="重新加载"><i data-i="refresh"></i></button>
     <button id="history" title="版本历史与备份" aria-label="版本历史与备份" aria-haspopup="dialog"><i data-i="clock"></i></button>
     <button id="toggle" title="批注列表"><i data-i="note"></i><b id="count">0</b></button>
@@ -19,6 +21,24 @@ export const markup = `<header>
     <div id="files"></div>
   </div>
 </section>
+<div id="reviewBar" hidden>
+  <div id="compare" hidden>
+    <button id="before">修改前</button><button id="after">修改后</button>
+    <button id="backNote" title="上一处修改">‹</button>
+    <button id="reviewIndex" title="定位并查看修改要求"></button>
+    <button id="nextNote" title="下一处修改">›</button>
+  </div>
+  <span id="reviewStatus" role="status"></span>
+  <button id="discard" title="仅清理未改动的预备副本">清理副本</button>
+  <button id="recover" title="取回批注到待发送列表，不会自动重发">取回批注</button>
+  <button id="finish">完成</button>
+</div>
+<div id="findBar" hidden>
+  <input id="findText" type="search" placeholder="查找正文" aria-label="查找正文">
+  <small id="findCount"></small><button id="findPrev" title="上一处">↑</button><button id="findNext" title="下一处">↓</button>
+  <input id="goto" type="number" min="1" title="输入页码后按 Enter" aria-label="跳到第几页">
+  <button id="findClose" title="关闭搜索">×</button>
+</div>
 <main>
   <nav id="slides" aria-label="幻灯片缩略图" hidden></nav>
   <div id="viewport" tabindex="0"><div id="pages"></div></div>
@@ -27,7 +47,7 @@ export const markup = `<header>
     <div id="list"></div>
   </aside>
   <div id="undoBar" hidden><span role="status" id="removed"></span>
-    <button id="undo" title="撤销删除 (Ctrl+Z)" aria-keyshortcuts="Control+Z">撤销</button>
+    <button id="undo" title="撤销删除 (Ctrl / ⌘ + Z)" aria-keyshortcuts="Control+Z">撤销</button>
   </div>
   <section id="delivery" hidden aria-label="批注操作">
     <button id="reviewNotes" title="查看批注"><i data-i="note"></i><span id="total"></span></button>
@@ -56,12 +76,12 @@ export const markup = `<header>
 </form>
 <footer>
   <div class="group">
-    <button id="text" aria-pressed="true" title="划选文字或点击图形，按住 Shift 点击可选整个对象"><i data-i="type"></i>自动</button>
+    <button id="text" aria-pressed="true" title="划选文字或点击图形，Shift 选整体，Alt 单击切换重叠对象，双击选词、三击选段"><i data-i="type"></i>自动</button>
     <button id="area" aria-pressed="false" title="框选任意区域"><i data-i="area"></i>框选</button>
   </div>
   <div class="group" id="pager">
     <button id="prev" title="上一张" aria-label="上一张" hidden><i data-i="prev"></i></button>
-    <span id="position"></span>
+    <button id="position" title="跳转到指定页"></button>
     <button id="next" title="下一张" aria-label="下一张" hidden><i data-i="next"></i></button>
   </div>
   <div class="zoom">

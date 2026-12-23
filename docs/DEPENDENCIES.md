@@ -1,9 +1,12 @@
 # 第三方依赖
 
-源码仓库仅记录依赖和版本，未打包 Office、Orca、PDFium 或第三方源码。安装与再分发请保留各发行包的许可证及附带声明。
+通用模式的浏览器依赖已打包在 [ooxml.mjs](../plugin/ooxml.mjs)，文件头保留许可证。未打包 Office、Orca 或 Python 运行环境。安装与再分发请保留各发行包的许可证及附带声明。
 
 | 依赖 | 用途 | 发行包标注 |
 | --- | --- | --- |
+| [ooxml-pages](https://github.com/Kai-Jungsthoefel/ooxml-pages) | Word 和 PowerPoint 排版 | MIT |
+| [zip.js](https://github.com/gildas-lormeau/zip.js) | 读取 Office 文档容器 | BSD-3-Clause |
+| [esbuild](https://github.com/evanw/esbuild)、[Playwright](https://github.com/microsoft/playwright) | 打包和浏览器测试 | MIT、Apache-2.0 |
 | [pywin32](https://github.com/mhammond/pywin32) | Office COM | PSF |
 | [pypdfium2](https://github.com/pypdfium2-team/pypdfium2) | 页面渲染和文本几何 | BSD-3-Clause、Apache-2.0 及所含 PDFium 组件的各自许可 |
 | [Pillow](https://github.com/python-pillow/Pillow) | PNG 和裁图 | MIT-CMU |

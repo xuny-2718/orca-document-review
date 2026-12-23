@@ -1,7 +1,16 @@
+import { pageSpan, select, clamp } from './selection.mjs'
+import { setupSearch } from './search.mjs'
 import { bindPage, popoverPosition } from './interaction.mjs'
 import { markup } from './shell.mjs'
 document.body.innerHTML = markup
 const inPanel = document.body.dataset.panel === 'right'
+let reviewIndex = 0,
+  comparing = false
+let sourceBlob,
+  review,
+  portable,
+  officeReady,
+  windows = true
 let stamp,
   openingPath,
   revision,
@@ -64,9 +73,19 @@ let observer,
   slide = 0,
   aspect = 1
 const slides = $('slides')
-function rpc(name, args = {}, key = token) {
+async function rpc(name, args = {}, key = token) {
+  if (args.notes) {
+    const data = JSON.stringify(args.notes)
+    if (new TextEncoder().encode(data).length > 48000) {
+      const id = crypto.randomUUID()
+      for (let offset = 0; offset < data.length; offset += 12000)
+        await rpc('notesPart', { id, offset, chunk: data.slice(offset, offset + 12000) }, key)
+      args = { ...args, notes: undefined, notesRef: id }
+    }
+  }
   const input = { ...args, token: key ?? null }
-  if (file && key === token && name !== 'find' && name !== 'open') input.resume = { file, digest }
+  if (file && key === token && name !== 'find' && name !== 'open')
+    input.resume = { file, digest, ...(portable ? { pages: portable.sizes.length } : {}) }
   return orca.plugin.request(name, input, { timeoutMs: 115000 })
 }
 const element = (tag, text, cls) => {
@@ -112,6 +131,77 @@ $('dock').hidden = inPanel
 $('reviewNotes').onclick = $('toggle').onclick = () => sidebar(aside.hidden)
 $('close').onclick = () => sidebar(false)
 
+// Two foreground slots. Background work never occupies both of them.
+const pageText = new WeakMap()
+const queue = []
+let running = 0
+function schedule(work, priority = 0, key = token) {
+  return new Promise((resolve, reject) => {
+    queue.push({ work, priority, key, resolve, reject })
+    queue.sort((a, b) => b.priority - a.priority)
+    drain()
+  })
+}
+function drain() {
+  while (queue.length && running < 2) {
+    if (queue[0].priority < 0 && running) return
+    const { work, key, resolve, reject } = queue.shift()
+    if (key !== token) {
+      resolve(null)
+      continue
+    }
+    running++
+    Promise.resolve(work())
+      .then(resolve, reject)
+      .finally(() => {
+        running--
+        drain()
+      })
+  }
+}
+function releaseDistantPages() {
+  if (!ready || dragPage) return
+  const loaded = Array.from(pages.querySelectorAll('.page .marks'), (node) => node.parentElement)
+  if (loaded.length <= 8) return
+  const current = slide || position()[0]
+  loaded.sort((a, b) => Math.abs(a.dataset.page - current) - Math.abs(b.dataset.page - current))
+  const view = viewport.getBoundingClientRect()
+  for (const el of loaded.slice(8)) {
+    const bounds = el.getBoundingClientRect()
+    if (!el.hidden && bounds.bottom > view.top && bounds.top < view.bottom) continue
+    if (
+      el === selectionLayer.parentNode ||
+      el.dataset.page == pending?.page ||
+      el.getAttribute('aria-busy') === 'true'
+    )
+      continue
+    const next = el.cloneNode(false)
+    next.classList.remove('over-object')
+    next.removeAttribute('aria-busy')
+    next.textContent = '正在加载第 ' + el.dataset.page + ' 页…'
+    el.replaceWith(next)
+    observer.observe(next)
+  }
+}
+
+const search = setupSearch({
+  $,
+  pages,
+  jump,
+  paint,
+  viewport,
+  fail,
+  async read(n) {
+    const cached = pageText.get(pages.children[n - 1])
+    if (cached) return cached
+    const key = token
+    return schedule(
+      async () => (portable ? portable.text(n) : (await officePage(n, key)).chars),
+      -1,
+      key,
+    )
+  },
+})
 function setupSlides(count, ratio, key) {
   thumbObserver?.disconnect()
   slides.replaceChildren()
@@ -130,7 +220,15 @@ function setupSlides(count, ratio, key) {
         thumbObserver.unobserve(target)
         if (requested.has(start)) continue
         requested.add(start)
-        rpc('thumbs', { start }, key)
+        const load = schedule(
+          () =>
+            portable
+              ? portable.page(start, true).then(({ image }) => [image])
+              : rpc('thumbs', { start }, key),
+          -1,
+          key,
+        )
+        load
           .then((images) => {
             if (key !== token) return
             images.forEach((image, i) => {
@@ -157,7 +255,7 @@ function setupSlides(count, ratio, key) {
     img.style.aspectRatio = ratio
     b.append(img)
     slides.append(b)
-    b.dataset.start = 1 + Math.floor((i - 1) / 12) * 12
+    b.dataset.start = portable ? i : 1 + Math.floor((i - 1) / 12) * 12
     thumbObserver.observe(b)
   }
 }
@@ -242,7 +340,7 @@ function clearCandidate() {
   if (!candidate) return
   candidate = null
   $('ask').hidden = true
-  selectionLayer.remove()
+  preview(null, null)
 }
 function offer(n, hover = false) {
   clearTimeout(hoverTimer)
@@ -266,7 +364,14 @@ $('ask').onclick = () => {
   edit(n)
 }
 function placeEditor() {
-  const target = pending || candidate
+  let target = pending || candidate
+  if (target?.segments) {
+    const end = target.segments.at(-1)
+    const last = pages.children[end.page - 1]?.getBoundingClientRect()
+    if (last && last.top + end.rect[1] * last.height < viewport.getBoundingClientRect().bottom)
+      target = { ...target, ...end }
+    else target = { ...target, lines: [target.lines[0]] }
+  }
   if (!target) return
   const page = pages.children[target.page - 1]
   if (!page) return
@@ -309,13 +414,19 @@ function placeEditor() {
   const [left, top] = popoverPosition(anchor, $('editor').getBoundingClientRect(), v)
   Object.assign($('editor').style, { left: left + 'px', top: top + 'px' })
 }
+function dismissLens() {
+  const page = pages.querySelector('.lens')?.parentElement
+  page?.onpointerleave()
+}
 viewport.onscroll = () => {
+  dismissLens()
   position()
   if (candidate?.hover) clearCandidate()
   placeEditor()
 }
 new ResizeObserver(placeEditor).observe($('editor'))
 function resize(value = zoom, pointer) {
+  dismissLens()
   const view = viewport.getBoundingClientRect()
   const x = pointer?.clientX ?? view.left + viewport.clientWidth / 2
   const y = pointer?.clientY ?? view.top + viewport.clientHeight * (slide ? 0.5 : 0.35)
@@ -370,17 +481,75 @@ function highlight(layer, n, cls) {
 // Keep saved annotations and focused buttons intact while the selection changes.
 const selectionLayer = element('div', null, 'selection')
 function preview(page, note) {
+  for (const layer of pages.querySelectorAll('.selection.extra')) layer.remove()
   if (!note) return selectionLayer.remove()
   selectionLayer.replaceChildren()
-  highlight(selectionLayer, note, ' selected')
-  if (selectionLayer.parentNode !== page) page.append(selectionLayer)
+  for (const [i, part] of (note.segments || [note]).entries()) {
+    const layer = i ? element('div', null, 'selection extra') : selectionLayer
+    const target = part.page ? pages.children[part.page - 1] : page
+    highlight(layer, { ...part, kind: note.kind }, ' selected')
+    if (layer.parentNode !== target) target?.append(layer)
+  }
+  if (!candidate || note.object || note.math || note.kind !== 'area') return
+  const [x, y, w, h] = note.rect
+  for (const [u, v] of [
+    [0, 0],
+    [0, 1],
+    [1, 0],
+    [1, 1],
+  ]) {
+    const handle = element('button', null, 'grip')
+    handle.title = '拖动调整选区'
+    handle.style.left = (x + u * w) * 100 + '%'
+    handle.style.top = (y + v * h) * 100 + '%'
+    handle.style.cursor = u === v ? 'nwse-resize' : 'nesw-resize'
+    handle.onpointerdown = (e) => {
+      e.stopPropagation()
+      e.preventDefault()
+      const corner = [x + (1 - u) * w, y + (1 - v) * h],
+        old = candidate
+      handle.setPointerCapture(e.pointerId)
+      $('ask').hidden = true
+      handle.onpointermove = (move) => {
+        const b = page.getBoundingClientRect()
+        const end = [clamp((move.clientX - b.left) / b.width), clamp((move.clientY - b.top) / b.height)]
+        const result = select(pageText.get(page) || [], 'area', corner, end)
+        if (!result) return
+        candidate = { ...result, page: note.page }
+        box(selectionLayer.firstElementChild, result.rect)
+        handle.style.left = end[0] * 100 + '%'
+        handle.style.top = end[1] * 100 + '%'
+      }
+      handle.onpointercancel = () => offer(old)
+      handle.onpointerup = () => {
+        if (candidate) offer(candidate)
+      }
+    }
+    selectionLayer.append(handle)
+  }
 }
 function paint(onlyPage) {
   const layers = (onlyPage || pages).querySelectorAll('.marks')
-  for (const layer of layers) layer.replaceChildren()
+  for (const layer of layers) {
+    layer.replaceChildren()
+    search.marks(layer, highlight)
+  }
+  const region = review?.state === 'review' && review.notes[reviewIndex]
+  if (region && !pending)
+    for (const part of region.segments || [region]) {
+      const layer = pages.children[part.page - 1]?.querySelector('.marks')
+      if (layer && (!onlyPage || layer.parentElement === onlyPage))
+        highlight(layer, { ...part, kind: region.kind }, ' reviewed')
+    }
   const shown = notes.filter((n) => n.id !== pending?.id)
   if (pending) shown.push(pending)
   for (const n of shown) {
+    for (const part of n.segments?.slice(1) || []) {
+      const target = pages.children[part.page - 1]
+      const marks = target?.querySelector('.marks')
+      if (marks && (!onlyPage || target === onlyPage))
+        highlight(marks, { ...part, kind: 'text' }, n === pending ? ' selected' : '')
+    }
     const page = pages.children[n.page - 1]
     if (onlyPage && page !== onlyPage) continue
     const layer = page?.querySelector('.marks')
@@ -460,9 +629,19 @@ $('cancel').onclick = cancel
 $('deleteNote').onclick = () => removeNote(pending)
 document.addEventListener('keydown', (e) => {
   if (e.isComposing || $('dialog').open) return
+  if ((e.ctrlKey || e.metaKey) && ['f', 'g'].includes(e.key.toLowerCase()) && ready && !pending) {
+    e.preventDefault()
+    search.open(e.key.toLowerCase() === 'g')
+    return
+  }
+  if (!$('findBar').hidden && e.key === 'Escape') {
+    search.close()
+    return
+  }
+  if (e.target.closest?.('input,textarea') && e.key !== 'Escape') return
   if (
     !$('undoBar').hidden &&
-    e.ctrlKey &&
+    (e.ctrlKey || e.metaKey) &&
     !e.altKey &&
     !e.shiftKey &&
     e.key.toLowerCase() === 'z' &&
@@ -482,7 +661,7 @@ document.addEventListener('keydown', (e) => {
       return
     }
   }
-  if (candidate && e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'x') {
+  if (candidate && (e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'x') {
     e.preventDefault()
     $('ask').click()
     return
@@ -545,7 +724,7 @@ $('undo').onclick = () => {
   }
 }
 function persist(next) {
-  if (new TextEncoder().encode(JSON.stringify(next)).length > 55000 || next.length > 50) {
+  if (new TextEncoder().encode(JSON.stringify(next)).length > 4000000 || next.length > 50) {
     notice('批注过多，请缩短选区或分批提交', true)
     return false
   }
@@ -572,6 +751,7 @@ $('editor').onsubmit = (e) => {
   }
 }
 function list() {
+  renderReview()
   if (!ready || busy) clearUndo()
   $('undoBar').hidden = !!pending || !deletions.length
   $('listCount').textContent = $('count').textContent = notes.length
@@ -623,6 +803,7 @@ function list() {
     : target?.dataset.provider
       ? '发送给 ' + target.dataset.provider + ' · ' + notes.length
       : '发送批注'
+  $('position').disabled = $('find').disabled = $('renderer').disabled = !ready || busy || !!pending
   $('history').disabled = !ready || busy || !!pending
   $('reload').disabled = busy || !!pending
   $('discover').disabled = busy
@@ -647,8 +828,7 @@ async function showPage(el, key) {
     el.removeAttribute('aria-busy')
   }
 }
-async function loadPage(el, key) {
-  const page = Number(el.dataset.page)
+async function officePage(page, key) {
   let raw = ''
   for (let part = 0; ; part++) {
     const result = await rpc('page', { page, part }, key)
@@ -656,13 +836,21 @@ async function loadPage(el, key) {
     raw += result.data
     if (!result.more) break
   }
-  const { image, chars, objects = [], native, parts, formulas, kinds } = JSON.parse(raw)
+  return JSON.parse(raw)
+}
+
+async function loadPage(el, key) {
+  const page = Number(el.dataset.page)
+  const result = await (portable ? portable.page(page) : officePage(page, key))
+  if (key !== token) return
+  const { image, chars, objects = [], native, parts, formulas, kinds } = result
   const img = new Image()
   img.alt = '第 ' + page + ' 页'
   img.src = 'data:image/png;base64,' + image
   await img.decode()
   if (key !== token || el.parentNode !== pages) return
   el.replaceChildren(img, element('div', null, 'marks'))
+  pageText.set(el, chars)
   comparePictures(img, page)
   bindPage(el, chars, objects, {
     native,
@@ -670,6 +858,30 @@ async function loadPage(el, key) {
     kinds,
     formulas,
     box,
+    scrollText(e) {
+      if (slide) return false
+      const b = viewport.getBoundingClientRect()
+      const direction = e.clientY < b.top + 18 ? -1 : e.clientY > b.bottom - 18 ? 1 : 0
+      const top = viewport.scrollTop
+      if (direction) viewport.scrollTop += direction * 10
+      return top !== viewport.scrollTop
+    },
+    allowText: () => mode === 'text' && ready && !busy && !pending,
+    span: (start, event) => {
+      if (slide) return
+      const target = pageAt(event.clientY)
+      if (!target || target === el) return
+      const b = target.getBoundingClientRect()
+      const end = [clamp((event.clientX - b.left) / b.width), clamp((event.clientY - b.top) / b.height)]
+      return pageSpan(
+        page,
+        +target.dataset.page,
+        start,
+        end,
+        (n) => pageText.get(pages.children[n - 1]),
+        b.width / b.height,
+      )
+    },
     automatic: () =>
       mode === 'text' && !pending && ready && !busy && aside.hidden && (!candidate || candidate.hover),
     hover: (n) => offer(n ? { ...n, page } : null, true),
@@ -689,7 +901,7 @@ async function loadPage(el, key) {
       dragPage = null
     },
     preview: (n) => preview(el, n),
-    edit: (n) => offer({ ...n, page }),
+    edit: (n) => offer({ page, ...n }),
   })
   paint(el)
 }
@@ -745,33 +957,50 @@ function showFilename(path) {
   $('filename').title = path
 }
 
-async function openFile(path, gen, pos, changed) {
+async function openFile(path, gen, pos, changed, bytes, renderer = null) {
   if (gen !== generation) return
   $('dialog').close()
   showFilename(path)
-  notice('正在用本机 Office 排版…')
-  const data = await rpc('open', { file: path })
+  notice('正在排版…')
+  const data = await rpc('open', { file: path, mode: renderer, hasSource: !!bytes })
   if (gen !== generation) return
-  if (data.needsSetup) {
-    notice('需要安装预览组件才能打开文档。')
-    const info = element('p', '将用本机 Python 从 PyPI 下载 pypdfium2、Pillow 和 pywin32，安装到独立环境。不会上传文档。')
-    const install = button('安装并打开', async () => {
-      if (gen !== generation || install.disabled) return
-      install.disabled = true
-      install.textContent = '正在安装…'
-      try {
-        await rpc('installPreview')
-      } catch (error) {
-        info.textContent = error.message
-        install.disabled = false
-        install.textContent = '重试安装'
-        return
-      }
-      if (gen === generation) await openFile(path, gen, pos, changed)
-    }, 'primary')
-    dialog('首次使用文档审阅', info, install)
-    return
+  if (data.segmented) {
+    let raw = ''
+    for (;;) {
+      const { text, more } = await rpc('readPart', { offset: raw.length })
+      if (gen !== generation) return
+      raw += text
+      if (!more) break
+    }
+    Object.assign(data, JSON.parse(raw))
   }
+  let next,
+    blob = bytes ? new Blob([bytes]) : null
+  if (data.portable) {
+    blob ||= await getSource(token)
+    const { portableView } = await import('./portable.mjs')
+    if (gen !== generation) return
+    next = await portableView(blob, /\.pptx$/i.test(path))
+    if (gen !== generation) return next.close()
+    data.sizes = next.sizes
+    try {
+      await rpc('layout', { count: data.sizes.length })
+    } catch (e) {
+      next.close()
+      throw e
+    }
+    if (gen !== generation) return next.close()
+  }
+  search.close()
+  portable?.close()
+  portable = next
+  sourceBlob = blob
+  windows = data.windows !== false
+  officeReady = data.officeReady
+  $('renderer').hidden = !windows
+  $('renderer').textContent = portable ? '内置' : 'Office'
+  $('insert').textContent = windows ? '仅加入聊天草稿' : '生成可复制的批注'
+  $('current').title = windows ? '发送到当前聊天并生成修订版' : '选择目标聊天'
   if (file !== path) revisionSource = revision?.file === path ? revision.source : null
   file = path
   if (!inPanel && !openingPath) editorSource = file
@@ -787,7 +1016,26 @@ async function openFile(path, gen, pos, changed) {
       for (const entry of entries)
         if (entry.isIntersecting) {
           observer.unobserve(entry.target)
-          showPage(entry.target, key)
+          const target = entry.target
+          schedule(
+            async () => {
+              if (target.parentNode !== pages) return
+              if (
+                target.hidden &&
+                slide &&
+                +target.dataset.page !== slide &&
+                target.isConnected &&
+                pages.childElementCount > 8
+              ) {
+                observer.observe(target)
+                return
+              }
+              await showPage(target, key)
+              if (token === key) releaseDistantPages()
+            },
+            +target.dataset.page === slide ? 2 : 1,
+            key,
+          )
         }
     },
     { root: viewport, rootMargin: '500px' },
@@ -812,7 +1060,15 @@ async function openFile(path, gen, pos, changed) {
   }
   ready = true
   cancel()
-  notice(changed ? '文件已更新，已恢复阅读位置。旧版草稿仅保留在旧版本中。' : '')
+  if (review?.file !== data.review?.file) reviewIndex = 0
+  review = data.review
+  if (review?.state === 'review' && review.file === file) revisionSource = review.source
+  if (review?.state === 'review') revision = null
+  if (review && review.source === file && ['sent', 'unknown', 'draft'].includes(review.state))
+    follow(review, review.notes)
+  renderReview()
+  if (data.fallback) notice('Office 暂不可用，已切换到内置预览。')
+  else notice(changed ? '文件已更新，已恢复阅读位置。旧版草稿仅保留在旧版本中。' : '')
   $('chats').replaceChildren()
   destination(false)
 }
@@ -845,7 +1101,7 @@ async function load(doc, force = false) {
   token = found.token
   digest = hex
   if (!found.matches.length) throw Error('未找到对应原件。请确认文件在当前本地工作区，保存后刷新。')
-  const open = (path) => openFile(path, gen, pos, changed)
+  const open = (path) => openFile(path, gen, pos, changed, bytes)
   if (editorSource && found.matches.includes(editorSource)) return open(editorSource)
   if (found.matches.length === 1) return open(found.matches[0])
   notice()
@@ -853,6 +1109,41 @@ async function load(doc, force = false) {
     '有多份相同文档，请选择要修改的文件',
     ...found.matches.map((p) => fileRow(p, found.root, () => open(p))),
   )
+}
+$('renderer').onclick = () => {
+  if (!ready || pending || busy) return
+  const key = token
+  const info = element(
+    'p',
+    '优先使用 Office，不可用时使用内置预览。当前文档和修订版会记住选择，两种模式的批注分别保存。',
+  )
+  const choose = async (mode) => {
+    if (key !== token || busy) return
+    $('dialog').close()
+    await openSide(file, true, true, mode)
+  }
+  const office = button(officeReady ? 'Office 高保真' : '安装 Office 预览组件', async () => {
+    if (!officeReady) {
+      office.disabled = true
+      office.textContent = '正在安装…'
+      try {
+        await rpc('installPreview')
+        officeReady = true
+      } catch (error) {
+        info.textContent = error.message
+        office.disabled = false
+        office.textContent = '重试安装'
+        return
+      }
+      if (!$('dialog').open || !office.isConnected) return
+    }
+    await choose('office')
+  })
+  if (!officeReady) info.textContent += ' 启用 Office 需要 Python，将从 PyPI 下载独立的预览组件。'
+  const builtIn = button('内置预览', () => choose('portable'))
+  builtIn.disabled = !!portable
+  office.disabled = !portable && officeReady
+  dialog('预览模式', info, office, builtIn)
 }
 $('reload').onclick = () =>
   (inPanel || (editorSource && file !== editorSource)
@@ -875,6 +1166,51 @@ $('dock').onclick = async () => {
     docking = false
     $('dock').disabled = !ready || busy || !!pending
   }
+}
+async function cacheDialog(action = 'report', days) {
+  const key = token
+  const usage = await rpc('storage', { action, days })
+  if (key !== token) return
+  const size = (bytes) =>
+    bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + ' MB' : Math.ceil(bytes / 1024) + ' KB'
+  const select = element('select')
+  select.setAttribute('aria-label', '自动清理期限')
+  for (const n of [0, 7, 30, 90])
+    select.append(new Option(n ? n + ' 天后清理' : '从不自动清理', String(n)))
+  select.value = String(usage.days)
+  select.onchange = () => cacheDialog('report', Number(select.value)).catch(fail)
+  function clean(key, label) {
+    const item = button(label + ' · ' + size(usage[key]), () => {
+      dialog(
+        '确认清理' + label + '？',
+        element(
+          'p',
+          key === 'preview'
+            ? '再次打开文档时将重新生成预览。'
+            : '历史聊天中的截图和选文附件可能失效。请确认旧会话已结束。',
+        ),
+        button('取消', () => cacheDialog()),
+        button('清理', () => cacheDialog(key), 'remove'),
+      )
+    })
+    item.disabled = !usage[key]
+    return item
+  }
+  dialog(
+    '本机存储',
+    element(
+      'p',
+      '所有工作区 · 已保护 ' + size(usage.protected) + '（打开的预览、备份、草稿和待核对记录）',
+    ),
+    clean('preview', '预览缓存'),
+    clean('attachments', '历史附件'),
+    select,
+    element(
+      'p',
+      '自动清理仅处理过期预览和已确认完成的附件。' +
+        (usage.removed ? '已释放 ' + size(usage.removed) + '。' : ''),
+    ),
+  )
 }
 $('history').onclick = async () => {
   try {
@@ -899,6 +1235,7 @@ $('history').onclick = async () => {
         }
         return row
       }),
+      button('本机存储与清理', () => cacheDialog()),
       button('备份当前版本', async () => {
         await rpc('backup', {}, key)
         $('dialog').close()
@@ -940,15 +1277,172 @@ function sample(img, [x, y, w, h]) {
   return ctx.getImageData(0, 0, 24, 24).data
 }
 
+async function compareVersion(target) {
+  if (!review || comparing || pending || busy) return
+  const job = review
+  comparing = true
+  try {
+    await openSide(target, true, true, job.portable ? 'portable' : 'office')
+    if (file !== target) return
+    if (target === job.source && digest !== job.digest) {
+      notice('原件已被更改，无法按原位置对比。', true)
+      return
+    }
+    review = job
+    revision = null
+    list()
+  } finally {
+    comparing = false
+  }
+}
+function moveReview(delta) {
+  if (!review || pending || busy) return
+  reviewIndex = (reviewIndex + delta + review.notes.length) % review.notes.length
+  const n = review.notes[reviewIndex]
+  if (!pages.children[n.page - 1]) return notice('修订版页数已变化，请查找原文。', true)
+  focusNote(n)
+  notice('第 ' + n.page + ' 页 · ' + n.comment.slice(0, 160))
+}
+$('before').onclick = () => compareVersion(review.source).catch(fail)
+$('after').onclick = () => compareVersion(review.file).catch(fail)
+$('backNote').onclick = () => moveReview(-1)
+$('nextNote').onclick = () => moveReview(1)
+$('reviewIndex').onclick = () => {
+  moveReview(0)
+  const n = review.notes[reviewIndex]
+  dialog(
+    '第 ' + n.page + ' 页 · 修改要求',
+    element('p', n.comment, 'requirement'),
+    button(
+      '继续修改此处',
+      () => {
+        $('dialog').close()
+        const { id, anchor, ...original } = n
+        const page = pages.children[n.page - 1]
+        if (!page) return
+        if (file === review.file) {
+          const chars = pageText.get(page)
+          if (!chars) return notice('请等页面加载后继续修改。')
+          // The previous text may have disappeared. Use the visible region
+          // rather than sending stale text from the original as the target.
+          const [x, y, w, h] = n.rect
+          const current = select(chars, 'area', [x, y], [x + w, y + h])
+          if (n.kind === 'text') {
+            if (n.segments) return notice('跨页原文可能已重排，请在修订版重新划选。')
+            return edit({
+              ...current,
+              kind: 'area',
+              page: n.page,
+              rect: n.rect,
+              lines: n.lines,
+              quote: current?.quote || '',
+              comment: '',
+            })
+          }
+          original.quote = current?.quote || ''
+        }
+        edit({ ...original, comment: '' })
+      },
+      'primary',
+    ),
+  )
+}
+$('discard').onclick = () => {
+  const job = review
+  dialog(
+    '清理未修改的副本？',
+    element(
+      'p',
+      '仅在尚未手动发送批注时使用。此操作会删除 ' +
+        job.file.split(/[\\/]/).at(-1) +
+        '，该副本的聊天链接将失效。',
+    ),
+    button('保留', () => $('dialog').close()),
+    button(
+      '确认删除副本',
+      async () => {
+        $('dialog').close()
+        if (review !== job || busy || job.source !== file) return
+        await rpc('discardDraft', { id: job.file })
+        if (review === job) {
+          review = null
+          revision = null
+          list()
+          notice('已清理副本，原件和批注已保留。')
+        }
+      },
+      'remove',
+    ),
+  )
+}
+function renderReview() {
+  $('reviewBar').hidden = !review || review.state === 'done'
+  if (!review) return
+  const changed = review.state === 'review'
+  $('compare').hidden = !changed
+  $('discard').hidden = review.state !== 'draft' || file !== review.source
+  $('before').setAttribute('aria-pressed', String(file === review.source))
+  $('after').setAttribute('aria-pressed', String(file === review.file))
+  $('reviewIndex').textContent = reviewIndex + 1 + ' / ' + review.notes.length
+  $('reviewIndex').title = review.notes[reviewIndex]?.comment || ''
+  for (const id of ['backNote', 'nextNote']) $(id).hidden = review.notes.length === 1
+  const label = changed
+    ? '待核对'
+    : {
+        draft: '未确认发送',
+        sent: '已发送 · 等待修改',
+        unknown: '请核对发送状态',
+        failed: '已取回',
+        review: '待核对',
+      }[review.state]
+  $('reviewStatus').textContent = label + ' · ' + review.notes.length + ' 条'
+  $('reviewStatus').title = review.file
+  $('recover').disabled = $('finish').disabled = busy || !!pending || !ready
+  $('recover').hidden = review.state === 'failed'
+  $('finish').textContent = changed ? '确认完成' : '结束跟踪'
+}
+function startReview(target, batch, state) {
+  reviewIndex = 0
+  if (target) review = { ...target, notes: batch, source: file, digest, portable: !!portable, state }
+  follow(target, batch)
+  renderReview()
+}
+async function setState(state) {
+  const job = review
+  if (!job) return
+  await rpc('reviewState', { id: job.file, state })
+  if (job !== review) return
+  job.state = state
+  revision = null
+  list()
+}
+$('finish').onclick = () => setState('done').catch(fail)
+$('recover').onclick = async () => {
+  const job = review
+  if (!job || pending || busy) return
+  try {
+    if (file !== job.source || !!portable !== job.portable)
+      await openSide(job.source, true, true, job.portable ? 'portable' : 'office')
+    if (file !== job.source || digest !== job.digest || !!portable !== job.portable)
+      return notice('原件或预览模式发生变化，请先核对版本。', true)
+    const saved = new Set(notes.map((n) => n.id))
+    if (!persist([...notes, ...job.notes.filter((n) => !saved.has(n.id))])) return
+    await saveQueue
+    if (review?.file === job.file) await setState('failed')
+    sidebar(true)
+    notice('已取回批注。请先核对原会话，再决定是否重新发送。')
+  } catch (e) {
+    fail(e)
+  }
+}
 function follow(target, batch) {
   revision = target && { ...target, source: file }
   if (!target) return
   startWatching()
   comparisons = []
   for (const { picture, page, rect } of batch) {
-    if (!picture) continue
     const before = sample(pages.children[page - 1]?.querySelector('img'), rect)
-    if (before) comparisons.push({ file: target.file, page, rect, before })
+    if (before) comparisons.push({ file: target.file, page, rect, before, picture })
   }
 }
 
@@ -957,7 +1451,10 @@ function comparePictures(img, page) {
     if (item.file !== file || item.page !== page) continue
     const after = sample(img, item.rect)
     if (after && after.every((value, i) => Math.abs(value - item.before[i]) <= 3)) {
-      notice('第 ' + page + ' 页有图片选区看起来没有变化，请核对修订版。', true)
+      notice(
+        '第 ' + page + ' 页有' + (item.picture ? '图片' : '') + '选区看起来没有变化，请核对修订版。',
+        true,
+      )
       break
     }
   }
@@ -986,6 +1483,60 @@ document.addEventListener('pointerdown', (e) => {
   )
     destination(false)
 })
+async function getSource(key) {
+  const chunks = []
+  for (let part = 0; ; part++) {
+    const result = await rpc('source', { part }, key)
+    if (token !== key) throw Error('文档已切换')
+    chunks.push(
+      Uint8Array.fromBase64
+        ? Uint8Array.fromBase64(result.data)
+        : Uint8Array.from(atob(result.data), (c) => c.charCodeAt(0)),
+    )
+    if (!result.more) return new Blob(chunks)
+  }
+}
+async function enriched(batch, key) {
+  try {
+    if (!sourceBlob) {
+      const blob = await getSource(key)
+      if (token !== key) return batch
+      sourceBlob = blob
+    }
+    const { locateNotes } = await import('./anchors.mjs')
+    return await locateNotes(sourceBlob, !!slide, batch)
+  } catch {
+    return batch
+  } // A missing or ambiguous XML part never blocks a visual selection.
+}
+async function stageCrops(batch, key) {
+  if (
+    !portable ||
+    batch.every((n) => n.kind === 'text' && (!n.parentRect || (n.anchor?.row && n.anchor?.col)))
+  )
+    return
+  const { crop } = await import('./portable.mjs')
+  const targets = await rpc('planCrops', { notes: batch }, key)
+  for (const { page, rect, mark } of targets) {
+    if (key !== token) throw Error('文档已切换')
+    let img = pages.children[page - 1]?.querySelector('img')
+    if (!img?.src.startsWith('data:image/png') || !img.naturalWidth) {
+      img = new Image()
+      img.src = 'data:image/png;base64,' + (await portable.page(page)).image
+      await img.decode()
+    }
+    const data = crop(
+      img,
+      rect.map((v) => v / 10000),
+      mark?.map((v) => v / 10000),
+    )
+    for (let offset = 0; offset < data.length; offset += 48000) {
+      const chunk = data.slice(offset, offset + 48000)
+      await rpc('crop', { chunk, offset, last: offset + chunk.length === data.length }, key)
+    }
+  }
+}
+
 $('insert').onclick = async () => {
   if (busy || !ready || pending || !notes.length) return
   busy = true
@@ -996,9 +1547,12 @@ $('insert').onclick = async () => {
   try {
     await saveQueue
     if (key !== token) return
-    const { status, message, revision } = await rpc('prefill', { notes }, key)
+    const batch = await enriched(notes, key)
+    await stageCrops(batch, key)
     if (key !== token) return
-    follow(revision, notes)
+    const { status, message, revision } = await rpc('prefill', { notes: batch }, key)
+    if (key !== token) return
+    startReview(revision, batch, 'draft')
     if (status === 'inserted') {
       notice('批注已放入当前聊天，尚未发送。可在输入框补充要求。')
       return
@@ -1008,13 +1562,14 @@ $('insert').onclick = async () => {
     field.readOnly = true
     field.value = message
     field.setAttribute('aria-label', '批注内容')
-    const reason =
-      status === 'occupied'
+    const reason = !windows
+      ? '复制批注到目标聊天'
+      : status === 'occupied'
         ? '已保留原有草稿'
         : status === 'check'
           ? '请核对聊天输入框'
           : '未找到可写的聊天输入框'
-    dialog(reason, element('p', '需要时按 Ctrl+C 复制以下内容，再粘贴到目标聊天。'), field)
+    dialog(reason, element('p', '复制以下内容，再粘贴到目标聊天。'), field)
     field.select()
   } catch (e) {
     if (key === token) fail(e)
@@ -1023,14 +1578,14 @@ $('insert').onclick = async () => {
     list()
   }
 }
-$('current').onclick = () => deliver(true)
+$('current').onclick = () => (windows ? deliver(true) : destination(true))
 $('send').onclick = () => deliver(false)
 async function deliver(current) {
   if (busy || !ready || !notes.length || pending || (!current && $('send').disabled)) return
   const key = token
   const id = $('chats').value
   const provider = current ? '当前' : $('chats').selectedOptions[0].dataset.provider
-  const batch = notes
+  const original = notes
   busy = true
   list()
   destination(false)
@@ -1038,10 +1593,13 @@ async function deliver(current) {
   try {
     await saveQueue
     if (key !== token) return
+    const batch = await enriched(original, key)
+    await stageCrops(batch, key)
+    if (key !== token) return
     const result = await rpc('submit', current ? { current, notes: batch } : { id, notes: batch }, key)
     if (token === key) {
       persist([])
-      follow(result.revision, batch)
+      startReview(result.revision, batch, 'sent')
       notice('已发送到' + provider + '聊天，修改后自动打开修订版。原件已保留。')
     }
   } catch (e) {
@@ -1053,8 +1611,18 @@ async function deliver(current) {
 }
 list()
 orca.plugin.on?.('review.drafts', (data) => {
-  if (data.file === file && data.digest === digest && data.token !== token && !busy) {
+  if (
+    data.file === file &&
+    data.digest === digest &&
+    data.token !== token &&
+    !!data.portable === !!portable &&
+    !busy
+  ) {
     clearUndo()
+    if (data.reload) {
+      if (!pending) openSide(file, true, true).catch(fail)
+      return
+    }
     notes = data.notes
     if (pending?.id && !notes.some((n) => n.id === pending.id)) {
       const text = $('comment').value
@@ -1066,12 +1634,12 @@ orca.plugin.on?.('review.drafts', (data) => {
   }
 })
 
-async function openSide(path, force = false, keepPosition = false) {
+async function openSide(path, force = false, keepPosition = false, renderer = null) {
   if (!force && (openingPath === path || (ready && file === path))) return
   if (busy) return
   const gen = ++generation
   const same = file === path
-  const old = { file, token, digest, ready }
+  const old = { file, token, digest, ready, zoom }
   const pos = same || keepPosition ? position() : [1, 0]
   if (pending && $('comment').value.trim()) {
     const draft = {
@@ -1094,23 +1662,18 @@ async function openSide(path, force = false, keepPosition = false) {
     const changed = same && digest !== found.digest
     token = found.token
     digest = found.digest
-    if (!same && !keepPosition) {
-      pages.replaceChildren()
-      setupSlides(0, 1)
-      notes = []
-      active = null
-      zoom = 1
-    }
-    await openFile(path, gen, pos, changed)
+    if (!same && !keepPosition) zoom = 1
+    await openFile(path, gen, pos, changed, null, renderer)
     if (gen === generation && !same) {
-      revision = null
+      if (review?.source !== file) revision = null
       comparisons = comparisons.filter((item) => item.file === file)
       if (!inPanel && file !== editorSource) startWatching()
     }
   } catch (e) {
-    if (gen === generation && old.ready && !same && file === old.file) {
+    if (gen === generation && old.ready && file === old.file) {
       token = old.token
       digest = old.digest
+      zoom = old.zoom
       ready = true
       showFilename(file)
       list()
@@ -1186,7 +1749,11 @@ else {
     workspaceId = current
     generation++
     openingPath = null
-    file = digest = token = revision = null
+    portable?.close()
+    portable = null
+    $('renderer').hidden = true
+    file = digest = token = revision = review = sourceBlob = null
+    search.close()
     comparisons = []
     revisionSource = null
     $('chats').replaceChildren()
@@ -1222,7 +1789,7 @@ function startWatching() {
   document.addEventListener('focusin', checkVersion)
 }
 async function checkVersion() {
-  if (!ready || busy || checking || !file || openingPath) return
+  if (!ready || busy || checking || !file || openingPath || comparing) return
   const key = token
   checking = true
   try {

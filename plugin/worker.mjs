@@ -1,15 +1,25 @@
-import { mkdir, readFile, writeFile, rename, stat } from 'node:fs/promises'
+import { storage, retention } from './storage.mjs'
+import { mkdir, readFile, writeFile, rename, stat, unlink } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import {
+  store,
+  unchangedDraft,
+  readReview,
+  saveReview,
   locate,
   documents,
   hash,
   orca as cli,
   verified,
+  workspaceFile,
   locations,
   office,
+  windows,
+  planCrops,
+  saveCrop,
   previewReady,
+  rendererMode,
   installPreview,
   reviewKey,
   chatTargets,
@@ -45,12 +55,23 @@ async function active(orca) {
   const ctx = await orca.host.call('workspace.readContext')
   const { workspaces } = await orca.host.call('workspace.list')
   const ws = workspaces.find((w) => w.id === ctx?.workspaceId)
-  if (!ws || (ws.hostId && ws.hostId !== 'local') || !/^[a-z]:[\\/]/i.test(ws.path))
-    throw Error('请在本机 Windows 工作区打开文档')
+  if (!ws || (ws.hostId && ws.hostId !== 'local') || !path.isAbsolute(ws.path))
+    throw Error('请在本机工作区打开文档')
   return ws
 }
 
 const isDeck = (doc) => /\.pptx$/i.test(doc.file)
+
+function portableLayout(doc, count) {
+  if (!Number.isInteger(count) || count < 1 || count > 100000) throw Error('文档页数无效')
+  doc.portable = true
+  doc.sizes = { length: count }
+  return true
+}
+
+function draftPath(doc) {
+  return path.join(doc.cache, doc.portable ? 'universal-draft.json' : 'draft.json')
+}
 
 async function prepare(doc) {
   const { cache, root, file, digest } = doc
@@ -95,6 +116,27 @@ export default function activate(orca) {
     if (opened.size >= 64) opened.delete(opened.keys().next().value)
     opened.set(token, doc)
   }
+  let lastClean = 0,
+    cleaning
+  async function manage(action, days) {
+    const keep = new Set()
+    for (const doc of opened.values()) {
+      if (doc.cache) keep.add(doc.cache)
+      if (doc.staged?.dir) keep.add(doc.staged.dir)
+    }
+    return storage(store, keep, action, days)
+  }
+  async function expire() {
+    if (Date.now() - lastClean < 86400000) return
+    lastClean = Date.now()
+    const days = await retention(store)
+    if (days && !cleaning) {
+      cleaning = manage('expired', days).finally(() => {
+        cleaning = null
+      })
+      await cleaning
+    }
+  }
   const sending = new Set()
   const pinned = new Map()
   orca.panels.handle('context', async () => (await active(orca)).id)
@@ -112,8 +154,7 @@ export default function activate(orca) {
   orca.panels.handle('choose', async ({ file }, { panel }) => {
     const workspace = await active(orca)
     const root = workspace.path
-    if (!(await documents(root)).includes(file)) throw Error('请选择当前工作区内的文档')
-    const digest = hash(await readFile(file))
+    const digest = hash(await readFile(await workspaceFile(root, file)))
     const token = randomUUID()
     remember(token, { panel: panel.id, workspace, root, matches: [file], digest })
     if (panel.id === 'review-side') pinned.set(workspace.id, file)
@@ -129,13 +170,67 @@ export default function activate(orca) {
         const root = workspace.path
         await verified(root, file, digest)
         doc = { file, digest, workspace, root, panel: panel.id, ...locations(file, digest) }
-        await prepare(doc)
+        if (input.resume.pages) portableLayout(doc, input.resume.pages)
+        else await prepare(doc)
         remember(input.token, doc)
       }
       if (name !== 'find' && doc?.panel !== panel.id) throw Error('连接已重置，请刷新预览')
+      if (input.notesRef) {
+        const transfer = doc.incoming
+        if (!transfer || transfer.id !== input.notesRef) throw Error('批注传输中断，请重试')
+        delete doc.incoming
+        input = { ...input, notes: JSON.parse(transfer.text) }
+      }
       return handler(input, doc, panel.id)
     })
   }
+  // Keep large selections out of individual panel messages.
+  handle('notesPart', ({ id, offset, chunk }, doc) => {
+    if (typeof chunk !== 'string' || chunk.length > 12000 || offset > 4000000)
+      throw Error('批注分段无效')
+    if (!offset) doc.incoming = { id, text: '' }
+    if (doc.incoming?.id !== id || doc.incoming.text.length !== offset) throw Error('批注传输中断')
+    doc.incoming.text += chunk
+    return true
+  })
+  handle('readPart', ({ offset }, doc) => {
+    if (!doc.outgoing || !Number.isSafeInteger(offset) || offset < 0) throw Error('请刷新批注')
+    const text = doc.outgoing.slice(offset, offset + 12000)
+    const more = offset + text.length < doc.outgoing.length
+    if (!more) delete doc.outgoing
+    return { text, more }
+  })
+  handle('storage', async ({ action = 'report', days }) => {
+    if (cleaning) await cleaning
+    if (!['preview', 'attachments', 'report'].includes(action)) throw Error('清理选项无效')
+    const keep = await retention(store, days)
+    cleaning = manage(action, 0).finally(() => {
+      cleaning = null
+    })
+    return { ...(await cleaning), days: keep }
+  })
+  handle('discardDraft', async ({ id }, doc) => {
+    if (sending.has(doc.file) || (await active(orca)).id !== doc.workspace.id) throw Error('请稍后重试')
+    sending.add(doc.file)
+    try {
+      await verified(doc.root, doc.file, doc.digest)
+      const job = await unchangedDraft(doc)
+      if (job?.file !== id || !job || (await revisionStamp(doc, id)) !== job.stamp)
+        throw Error('副本已提交或发生变化，已保留文件。')
+      await unlink(job.file)
+      await saveReview({ ...job, state: 'done' })
+      return true
+    } finally {
+      sending.delete(doc.file)
+    }
+  })
+  handle('reviewState', async ({ id, state }, doc) => {
+    const job = await readReview(doc, id === doc.file)
+    if (!job || job.file !== id || !['done', 'failed', 'review'].includes(state))
+      throw Error('批注记录已更新，请刷新')
+    await saveReview({ ...job, state })
+    return true
+  })
   handle('find', async (info, _, panel) => {
     const workspace = await active(orca)
     const root = workspace.path
@@ -160,35 +255,122 @@ export default function activate(orca) {
     if ((await active(orca)).id !== doc.workspace.id) throw Error('请切回原工作区')
     return once('installPreview', installPreview)
   })
-  handle('open', async ({ file }, doc) => {
+  handle('open', async ({ file, mode, hasSource }, doc) => {
     if (!doc.matches?.includes(file)) throw Error('文件与打开的内容不匹配')
-    if (!previewReady()) return { needsSetup: true }
     Object.assign(doc, { file, ...locations(file, doc.digest) })
-    const sizes = await prepare(doc)
-    const draft = await readFile(path.join(doc.cache, 'draft.json'), 'utf8').catch(() => '[]')
+    mode = await rendererMode(file, mode)
+    let fallback = false
+    const officeReady = previewReady()
+    doc.portable = mode === 'portable' || !officeReady
+    if (!doc.portable) {
+      try {
+        await prepare(doc)
+      } catch {
+        fallback = true
+        doc.portable = true
+      }
+    }
+    if (doc.portable) {
+      const data = await verified(doc.root, file, doc.digest)
+      await mkdir(doc.cache, { recursive: true })
+      if (!hasSource) {
+        doc.bytes = data
+        // Cancelled transfers must not pin entire presentations in idle sessions.
+        setTimeout(() => {
+          delete doc.bytes
+        }, 30000).unref()
+      }
+    }
+    const notes = await readFile(draftPath(doc), 'utf8')
+      .then(JSON.parse)
+      .catch(() => [])
+    expire().catch(() => {})
+    const outgoing = await readReview(doc)
+    const incoming = await readReview(doc, true)
+    const review = outgoing && outgoing.state !== 'done' ? outgoing : incoming || outgoing
+    if (
+      review &&
+      review.file === doc.file &&
+      ['sent', 'unknown', 'draft'].includes(review.state) &&
+      review.digest !== doc.digest
+    ) {
+      review.state = 'review'
+      await saveReview(review)
+    }
+    const payload = { notes, review }
+    const data = JSON.stringify(payload)
+    if (Buffer.byteLength(data) > 48000) doc.outgoing = data
+    else delete doc.outgoing
     const s = await stat(file)
     return {
-      sizes,
-      notes: JSON.parse(draft),
+      portable: doc.portable,
+      windows,
+      fallback,
+      officeReady,
+      sizes: doc.portable ? null : doc.sizes,
+      ...(doc.outgoing ? { segmented: true } : payload),
       stamp: [s.mtimeMs, s.size].join('/'),
     }
   })
+  handle('source', async ({ part }, doc) => {
+    if (!Number.isSafeInteger(part) || part < 0) throw Error('预览请求无效')
+    const bytes = doc.bytes || (await verified(doc.root, doc.file, doc.digest))
+    if (!doc.bytes && !part) {
+      doc.bytes = bytes
+      setTimeout(() => {
+        if (doc.bytes === bytes) delete doc.bytes
+      }, 30000).unref()
+    }
+    const start = part * 330000
+    const more = start + 330000 < bytes.length
+    if (!more) delete doc.bytes
+    return { data: bytes.subarray(start, start + 330000).toString('base64'), more }
+  })
+  handle('layout', ({ count }, doc) => {
+    if (!doc.portable) throw Error('预览模式已变化')
+    return portableLayout(doc, count)
+  })
+  handle('planCrops', ({ notes }, doc) => {
+    if (!doc.portable) throw Error('预览模式已变化')
+    return planCrops(doc, notes)
+  })
+  handle('crop', (input, doc) => saveCrop(doc, input))
   handle('thumbs', ({ start }, doc) => {
-    if (!isDeck(doc) || !Number.isInteger(start) || start < 1 || start > doc.sizes.length)
+    if (
+      doc.portable ||
+      !isDeck(doc) ||
+      !Number.isInteger(start) ||
+      start < 1 ||
+      start > doc.sizes.length
+    )
       throw Error('幻灯片页码无效')
     return once(doc.cache + '/thumbs/' + start, () => office('thumbs', doc.cache, start))
   })
   handle('page', async ({ page, part }, doc) => {
-    const data = await pageData(doc, page)
+    if (doc.portable) throw Error('预览模式已变化')
+    if (!Number.isSafeInteger(part) || part < 0) throw Error('分页参数无效')
+    const data = doc.transfers?.get(page) || (await pageData(doc, page))
     const chunk = 450000
-    return { data: data.slice(part * chunk, (part + 1) * chunk), more: data.length > (part + 1) * chunk }
+    const more = data.length > (part + 1) * chunk
+    if (more) {
+      doc.transfers ||= new Map()
+      doc.transfers.set(page, data)
+      if (!part) setTimeout(() => doc.transfers?.delete(page), 30000).unref()
+    } else doc.transfers?.delete(page)
+    return { data: data.slice(part * chunk, (part + 1) * chunk), more }
   })
   handle('draft', async ({ notes, token }, doc) => {
-    const dest = path.join(doc.cache, 'draft.json')
+    const dest = draftPath(doc)
     const tmp = dest + '.' + randomUUID()
     await writeFile(tmp, JSON.stringify(notes))
     await rename(tmp, dest)
-    await orca.panels.post('review.drafts', { file: doc.file, digest: doc.digest, token: token, notes })
+    await orca.panels.post('review.drafts', {
+      file: doc.file,
+      digest: doc.digest,
+      token,
+      ...(Buffer.byteLength(JSON.stringify(notes)) > 48000 ? { reload: true } : { notes }),
+      portable: doc.portable,
+    })
     return true
   })
   handle('chats', (_, doc) => chatTargets(doc.workspace))

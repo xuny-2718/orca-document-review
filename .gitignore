@@ -6,7 +6,6 @@
 *.pptx
 *.pdf
 *.png
-!/docs/images/*.png
 *.jpg
 *.env*
 *.key

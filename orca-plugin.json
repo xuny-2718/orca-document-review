@@ -1,11 +1,10 @@
 {
   "manifestVersion": 2,
   "id": "document-review",
-  "publisher": "xuny-2718",
   "name": "Document Review",
   "repository": "https://github.com/xuny-2718/orca-document-review",
-  "description": "在 Word 和 PPT 中选中内容、添加批注，让 AI 生成修订副本。需 Windows、桌面版 Office 和 Python。",
-  "version": "0.8.4",
+  "description": "在 Word 和 PPT 中选中内容、添加批注，让 AI 生成修订副本。内置离线预览，可选 Windows Office 高保真模式。",
+  "version": "0.9.0",
   "license": "MIT",
   "engines": { "orca": ">=1.4.317" },
   "pluginApi": 1,

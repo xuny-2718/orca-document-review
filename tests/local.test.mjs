@@ -2,7 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import os from 'node:os'
-import { mkdir, mkdtemp, readFile, writeFile, rm, utimes } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, writeFile, rm, symlink, utimes } from 'node:fs/promises'
 import {
   hash,
   documents,
@@ -22,9 +23,10 @@ import {
   validateNotes,
   buildReview,
   batchMessage,
+  readReview,
   submit,
 } from '../plugin/local.mjs'
-import { select } from '../plugin/selection.mjs'
+import { select, selectionFrom } from '../plugin/selection.mjs'
 
 const chars = [['中', 0.1, 0.1, 0.1, 0.1], ['A', 0.2, 0.1, 0.1, 0.1], '\n', ['B', 0.1, 0.3, 0.1, 0.1]]
 test('reverse drag, mixed text, line highlights and crop bounds', () => {
@@ -165,6 +167,10 @@ test('a single text edit travels in a new copy link, without a manifest or previ
   }
   const { receipt, revision } = await submit(doc, 'test', [note], send)
   assert.equal(receipt, 'ok')
+  const job = await readReview(doc)
+  assert.equal(job.state, 'sent')
+  assert.deepEqual(job.notes, [note])
+  assert.equal(job.file, revision.file)
   assert.equal((await history(doc)).length, 1)
   assert.equal(await readFile(revision.file, 'utf8'), 'before')
   assert.equal(await revisionStamp(doc, revision.file), revision.stamp)
@@ -451,6 +457,28 @@ test('picture details use a marked crop and page-specific image editing guidance
   assert.match(review.task, /改像素.*共用图.*换色/)
 })
 
+test('workspace aliases are valid but links within the workspace cannot redirect a document', async (t) => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'review-alias-'))
+  t.after(() => rm(tmp, { recursive: true, force: true }))
+  const actual = path.join(tmp, 'actual')
+  const root = path.join(tmp, 'alias')
+  const outside = path.join(tmp, 'outside')
+  await mkdir(path.join(actual, '资料'), { recursive: true })
+  await mkdir(outside)
+  await symlink(actual, root, 'junction')
+  await symlink(outside, path.join(actual, 'external'), 'junction')
+  await symlink(path.join(actual, '资料'), path.join(actual, 'redirect'), 'junction')
+  const name = '示例 A.pptx'
+  const digest = hash('sample')
+  await writeFile(path.join(actual, '资料', name), 'sample')
+  await writeFile(path.join(outside, name), 'sample')
+  const bytes = await verified(root, path.join(root, '资料', name), digest)
+  assert.equal(bytes.toString(), 'sample')
+  for (const dir of ['external', 'redirect']) {
+    await assert.rejects(verified(root, path.join(root, dir, name), digest), /仅支持工作区/)
+  }
+})
+
 test('workspace checks reject unrelated paths before accessing the file system', async () => {
   const root = path.resolve('workspace')
   for (const file of ['relative.docx', path.resolve('elsewhere', 'sample.pptx')]) {
@@ -484,4 +512,18 @@ test('right panel uses the installed publisher key', async () => {
     const plugins = [{ pluginKey, panels: [{ id: 'review-side' }], status: 'running' }]
     assert.equal(await reviewKey(async () => ({ plugins })), pluginKey)
   }
+})
+
+test('panel fallback follows the local or repository installation without a publisher field', async () => {
+  const manifest = JSON.parse(await readFile(new URL('../orca-plugin.json', import.meta.url), 'utf8'))
+  const dev = existsSync(new URL('../plugin/orca-plugin.json', import.meta.url))
+  const owner = dev ? 'local' : new URL(manifest.repository).pathname.split('/')[1]
+  assert.equal(await reviewKey(async () => ({ plugins: [] })), owner + '.document-review')
+})
+
+test('long mixed selections include the final character in the local attachment', () => {
+  const quote = '词ABC🐳'.repeat(3200) + '终'
+  const n = selectionFrom([...quote].map((c) => [c, 0.1, 0.2, 0.01, 0.02]))
+  assert.equal(n.quote, quote)
+  assert.ok(buildReview([n]).quotes.has(quote))
 })

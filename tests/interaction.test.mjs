@@ -86,3 +86,16 @@ test('formula ink targets support a missing italic glyph, scripts, drag and Shif
     assert.equal(selection.parentRect, undefined)
   }
 })
+
+import { pageSpan, textUnit } from '../plugin/selection.mjs'
+import { findText } from '../plugin/search.mjs'
+test('cross-page selection, Chinese and English word boundaries, multi-line search', () => {
+  const page = (s) => [...s].map((c, i) => [c, i * 0.05, 0.15, 0.04, 0.05])
+  const pages = [page('中文 Hello'), page('New Page')]
+  const span = pageSpan(2, 1, [0.11, 0.17], [0.16, 0.17], (n) => pages[n - 1], 1)
+  assert.equal(span.quote, 'Hello\nNew')
+  assert.equal(span.segments.length, 2)
+  assert.equal(textUnit(pages[0], [0.2, 0.16], 1, false).quote, 'Hello')
+  assert.equal(textUnit(pages[0], [0.2, 0.16], 1, true).quote, '中文 Hello')
+  assert.equal(findText([...pages[0], '\n', ...pages[1]], 'hello new').length, 1)
+})

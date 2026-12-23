@@ -413,7 +413,6 @@ test('right panel keeps chat separate, tracks files and ignores terminal-only ch
             if (++installs === 1) throw Error('离线')
             return true
           case 'open':
-            if (installs < 2) return { needsSetup: true }
             return {
               sizes:
                 selected === files[1]
@@ -493,7 +492,11 @@ test('right panel keeps chat separate, tracks files and ignores terminal-only ch
   await flush()
   assert.equal(selected, files[0])
   assert.equal(installs, 0, 'opening a document must not install packages')
+  $('renderer').click()
   assert.match($('options').textContent, /PyPI/)
+  assert.deepEqual(Array.from($('options').querySelectorAll('button'), b => b.textContent), [
+    '安装 Office 预览组件', '内置预览',
+  ])
   const install = $('options').querySelector('button')
   install.click()
   install.click()

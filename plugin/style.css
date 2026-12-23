@@ -570,13 +570,14 @@ footer button {
   outline: 1.5px dashed #1887ff;
   border-radius: 2px;
 }
-.math-lens {
+.lens {
   position: absolute;
-  width: 160px;
-  height: 80px;
+  z-index: 3;
   background: white;
   border-radius: 9px;
-  box-shadow: 0 2px 14px #0003, 0 0 0 1px #8884;
+  box-shadow:
+    0 2px 14px #0003,
+    0 0 0 1px #8884;
   pointer-events: none;
 }
 .over-object {
@@ -998,4 +999,127 @@ body:has(.selection):has(#ask:not([hidden])) #delivery {
   .file-row {
     gap: 8px;
   }
+}
+
+#renderer {
+  padding: 2px 6px;
+  font-size: 12px;
+  color: var(--dim);
+  background: var(--hover);
+  min-height: 23px;
+}
+#renderer:hover {
+  color: var(--link);
+  background: var(--tint);
+}
+
+#reviewBar,
+#findBar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  background: var(--bg);
+}
+#reviewStatus {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dim);
+}
+#reviewBar button,
+#findBar button {
+  min-height: 24px;
+  padding: 2px 6px;
+  font-size: 12px;
+}
+#reviewBar button:hover {
+  color: var(--link);
+}
+.browsing #reviewBar,
+.browsing #findBar {
+  display: none;
+}
+
+#compare {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+#compare button[aria-pressed='true'] {
+  color: var(--link);
+  background: var(--tint);
+}
+#reviewIndex {
+  font-variant-numeric: tabular-nums;
+}
+#reviewBar {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+#reviewBar button {
+  white-space: nowrap;
+}
+#reviewBar #backNote,
+#reviewBar #nextNote {
+  font-size: 18px;
+}
+.mark.reviewed {
+  pointer-events: none;
+  outline: 2px solid #d88a17;
+  background: #ffbd3824;
+  border-radius: 2px;
+}
+#options .requirement {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+#findBar input {
+  color: var(--fg);
+  background: var(--hover);
+  border: 1px solid var(--line);
+  padding: 5px;
+  border-radius: 5px;
+  min-width: 0;
+}
+#findText {
+  flex: 1;
+}
+#goto {
+  width: 56px;
+}
+#position {
+  padding: 0 3px;
+  color: inherit;
+  font-size: inherit;
+}
+.mark.found {
+  background: #ffdf5099;
+}
+.mark.found.chosen {
+  background: #ffad43b3;
+  outline: 1px solid #e08d24;
+}
+
+.grip {
+  pointer-events: auto;
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  min-height: 0;
+  min-width: 0;
+  transform: translate(-50%, -50%);
+  background: white;
+  border: 1.5px solid #147df5;
+  border-radius: 50%;
+  padding: 0;
+  touch-action: none;
+  z-index: 2;
+}
+.grip:active {
+  background: #147df5;
 }

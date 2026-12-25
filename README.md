@@ -1,6 +1,10 @@
 # Orca Document Review
 
+**简体中文** · [English](README.en.md)
+
 在 Orca 里打开 Word 或 PowerPoint，选中要改的地方，写下修改要求。AI 在副本上修改，原文件保留。
+
+Review Word documents and PowerPoint slides in Orca. Select text, a chart element, or any region and ask your AI agent to edit a copy. The original stays intact.
 
 ## 安装
 

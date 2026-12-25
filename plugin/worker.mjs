@@ -15,6 +15,7 @@ import {
   workspaceFile,
   locations,
   office,
+  officePage,
   windows,
   planCrops,
   saveCrop,
@@ -35,13 +36,6 @@ import {
 } from './local.mjs'
 
 const jobs = new Map()
-// Keep Office automation serial. PowerPoint can share one application across exports.
-let exportsDone = Promise.resolve()
-function exportOffice(file, cache) {
-  const run = exportsDone.then(() => office('export', file, cache))
-  exportsDone = run.catch(() => {})
-  return run
-}
 function once(key, work) {
   if (!jobs.has(key))
     jobs.set(
@@ -73,36 +67,50 @@ function draftPath(doc) {
   return path.join(doc.cache, doc.portable ? 'universal-draft.json' : 'draft.json')
 }
 
-async function prepare(doc) {
+function layoutPath(doc, page) {
+  return path.join(doc.cache, page + (isDeck(doc) ? '.slide-v8.json' : '.layout-v4.json'))
+}
+
+async function prepare(doc, page = 1) {
   const { cache, root, file, digest } = doc
   await verified(root, file, digest)
   await mkdir(cache, { recursive: true })
-  doc.sizes = await once(cache, async () => {
+  const { sizes, partial } = await once(cache, async () => {
+    const index = path.join(cache, 'pages-v1.json')
+    try {
+      return { sizes: JSON.parse(await readFile(index, 'utf8')), partial: true }
+    } catch { /* Try a previously exported full PDF before starting Office. */ }
     const meta = path.join(cache, isDeck(doc) ? 'deck-v5.json' : 'sizes.json')
     try {
       await stat(path.join(cache, 'document.pdf'))
-      return JSON.parse(await readFile(meta, 'utf8'))
+      return { sizes: JSON.parse(await readFile(meta, 'utf8')), partial: false }
     } catch {
-      const sizes = await exportOffice(file, cache)
+      const first = await officePage(doc, page)
       await verified(root, file, digest)
-      await writeFile(meta, JSON.stringify(sizes))
-      return sizes
+      await writeFile(layoutPath(doc, first.page), JSON.stringify(first.geometry))
+      const sizes = Array(first.count).fill(first.geometry.size)
+      await writeFile(index, JSON.stringify(sizes))
+      return { sizes, partial: true }
     }
   })
-  return doc.sizes
+  Object.assign(doc, { sizes, partial })
+  return sizes
 }
 
 async function pageData(doc, page) {
   if (!Number.isInteger(page) || page < 1 || page > doc.sizes.length) throw Error('页码超出范围')
   const base = path.join(doc.cache, String(page))
-  const layout = base + (isDeck(doc) ? '.slide-v8.json' : '.layout-v4.json')
+  const layout = layoutPath(doc, page)
   return once(base, async () => {
     let geometry
     try {
       geometry = await readFile(layout, 'utf8')
       await stat(base + '.png')
     } catch {
-      geometry = JSON.stringify(await office('page', doc.cache, page))
+      const data = doc.partial
+        ? (await officePage(doc, page)).geometry
+        : await office('page', doc.cache, page)
+      geometry = JSON.stringify(data)
       await writeFile(layout, geometry)
     }
     const image = await readFile(base + '.png', 'base64')
@@ -151,14 +159,16 @@ export default function activate(orca) {
       last: files.includes(last) ? last : null,
     }
   })
-  orca.panels.handle('choose', async ({ file }, { panel }) => {
+  orca.panels.handle('choose', async ({ file, includeSource }, { panel }) => {
     const workspace = await active(orca)
     const root = workspace.path
-    const digest = hash(await readFile(await workspaceFile(root, file)))
+    const bytes = await readFile(await workspaceFile(root, file))
+    const digest = hash(bytes)
     const token = randomUUID()
     remember(token, { panel: panel.id, workspace, root, matches: [file], digest })
     if (panel.id === 'review-side') pinned.set(workspace.id, file)
-    return { token, digest }
+    const source = includeSource && bytes.length <= 330000 ? bytes.toString('base64') : null
+    return { token, digest, size: bytes.length, source }
   })
   function handle(name, handler) {
     orca.panels.handle(name, async (input, { panel }) => {
@@ -255,7 +265,7 @@ export default function activate(orca) {
     if ((await active(orca)).id !== doc.workspace.id) throw Error('请切回原工作区')
     return once('installPreview', installPreview)
   })
-  handle('open', async ({ file, mode, hasSource }, doc) => {
+  handle('open', async ({ file, mode, hasSource, page }, doc) => {
     if (!doc.matches?.includes(file)) throw Error('文件与打开的内容不匹配')
     Object.assign(doc, { file, ...locations(file, doc.digest) })
     mode = await rendererMode(file, mode)
@@ -264,7 +274,7 @@ export default function activate(orca) {
     doc.portable = mode === 'portable' || !officeReady
     if (!doc.portable) {
       try {
-        await prepare(doc)
+        await prepare(doc, Number.isSafeInteger(page) && page > 0 ? page : 1)
       } catch {
         fallback = true
         doc.portable = true
@@ -335,7 +345,7 @@ export default function activate(orca) {
     return planCrops(doc, notes)
   })
   handle('crop', (input, doc) => saveCrop(doc, input))
-  handle('thumbs', ({ start }, doc) => {
+  handle('thumbs', async ({ start, single }, doc) => {
     if (
       doc.portable ||
       !isDeck(doc) ||
@@ -344,7 +354,23 @@ export default function activate(orca) {
       start > doc.sizes.length
     )
       throw Error('幻灯片页码无效')
-    return once(doc.cache + '/thumbs/' + start, () => office('thumbs', doc.cache, start))
+    if (!doc.partial)
+      return once(doc.cache + '/thumbs/' + start + '/' + !!single, () =>
+        office('thumbs', doc.cache, start, single ? 1 : 12),
+      )
+    const images = []
+    for (let n = start; n <= Math.min(doc.sizes.length, single ? start : start + 11); n++) {
+      const file = path.join(doc.cache, n + '.jpg')
+      images.push(await once(file, async () => {
+        try {
+          return await readFile(file, 'base64')
+        } catch {
+          await officePage(doc, n, true)
+          return readFile(file, 'base64')
+        }
+      }))
+    }
+    return images
   })
   handle('page', async ({ page, part }, doc) => {
     if (doc.portable) throw Error('预览模式已变化')

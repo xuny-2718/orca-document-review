@@ -1,7 +1,7 @@
 // Real Chromium UI → real worker with an isolated local workspace, no Office, Python or Agent.
 import assert from 'node:assert/strict'
 import path from 'node:path'
-import { mkdtemp, readFile, mkdir, copyFile, rm, writeFile, unlink } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, mkdir, copyFile, rm, writeFile, unlink } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { chromium } from 'playwright-core'
 
@@ -88,6 +88,19 @@ try {
   await page.exposeFunction('wordData', () => readFile('.test/中文 示例.docx', 'base64'))
   await page.addInitScript(() => {
     window.orca = { on() {}, plugin: { on() {}, request: window.request } }
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('.file-row')) return
+      const start = performance.now()
+      window.firstPaint = new Promise((resolve) => {
+        const observer = new MutationObserver(() => {
+          if (!document.getElementById('quickPreview')) return
+          observer.disconnect()
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve(performance.now() - start)))
+        })
+        observer.observe(document.querySelector('main'), { childList: true })
+        setTimeout(() => observer.disconnect(), 10000)
+      })
+    }, true)
   })
   await page.goto('https://review.test/panel.html')
   const ready = async (n, mode = '内置') => {
@@ -120,6 +133,25 @@ try {
     await page.mouse.click(x, y)
     assert.equal(await page.locator('.lens').count(), 0)
   }
+  async function checkQuickPreview(start, type) {
+    const preview = await page.waitForSelector('#quickPreview')
+    const first = Math.round(await page.evaluate(() => window.firstPaint))
+    assert.match(await page.textContent('#notice'), /只读预览/)
+    const pixels = await preview.screenshot()
+    assert.ok(await page.evaluate(async (png) => {
+      const image = await createImageBitmap(new Blob([Uint8Array.fromBase64(png)]))
+      const ctx = new OffscreenCanvas(image.width, image.height).getContext('2d')
+      ctx.drawImage(image, 0, 0)
+      const data = ctx.getImageData(0, 0, image.width, image.height).data
+      return data.some((c, i) => i % 4 === 0 && c < 160 && data[i + 3] === 255)
+    }, pixels.toString('base64')))
+    await preview.click({ force: true })
+    assert.equal(await page.isVisible('#ask'), false)
+    await preview.waitForElementState('hidden')
+    await ready(1, 'Office')
+    console.log(type, 'first visible', first, 'ms, Office ready', Date.now() - start, 'ms')
+  }
+  const deckStart = Date.now()
   await page.getByText('原生图表测试.pptx').click()
   const switchMode = async (label, display, n) => {
     const before = await page
@@ -169,7 +201,7 @@ try {
     await page.waitForFunction(() => document.querySelector('.page').clientWidth > 900)
   }
   if (office) {
-    await ready(1, 'Office')
+    await checkQuickPreview(deckStart, 'PPTX')
     await narrowPreview()
     await switchMode('内置预览', '内置', 1)
     await switchMode('Office 高保真', 'Office', 1)
@@ -296,9 +328,10 @@ try {
   await page.click('#finish')
   await page.waitForSelector('#reviewBar', { state: 'hidden' })
   await page.click('#choose')
+  const wordStart = Date.now()
   await page.locator('#options').getByText('中文 示例.docx').click()
   if (office) {
-    await ready(1, 'Office')
+    await checkQuickPreview(wordStart, 'DOCX')
     await switchMode('内置预览', '内置', 1)
   }
   await ready(1)
@@ -416,7 +449,31 @@ try {
     if (!part.more) break
   }
   assert.deepEqual(JSON.parse(raw).notes, JSON.parse(long))
-  if (stress) await (await import('./scale.mjs')).runScale(page)
+  if (stress && office) {
+    const { hash, locations } = await import('../plugin/local.mjs')
+    for (const ext of ['pptx', 'docx']) {
+      const title = '压力测试.' + ext
+      const file = path.join(workspace.path, title)
+      const { cache } = locations(file, hash(await readFile(file)))
+      const rendered = async () => (await readdir(cache)).filter((s) => s.endsWith('.png')).sort()
+      await page.click('#choose')
+      const start = Date.now()
+      await page.locator('#options').getByText(title).click()
+      await checkQuickPreview(start, title)
+      assert.equal(await page.locator('.page').count(), 100)
+      assert.deepEqual(await rendered(), ['1.png'])
+      await page.evaluate(() => {
+        const nav = document.getElementById('slides')
+        if (nav.hidden) document.querySelectorAll('.page')[72].scrollIntoView({ block: 'center' })
+        else nav.children[72].click()
+      })
+      await ready(73, 'Office')
+      assert.deepEqual(await rendered(), ['1.png', '73.png'])
+      const layout = ext === 'pptx' ? '73.slide-v8.json' : '73.layout-v4.json'
+      const { chars } = JSON.parse(await readFile(path.join(cache, layout), 'utf8'))
+      assert.match(chars.map(([c]) => c).join(''), /073/)
+    }
+  } else if (stress) await (await import('./scale.mjs')).runScale(page)
   assert.deepEqual(errors, [])
   if (!office) assert.ok(!calls.some((n) => ['page', 'thumbs', 'installPreview', 'submit'].includes(n)))
   console.log(

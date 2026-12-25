@@ -24,6 +24,17 @@ await build({
     {
       name: 'offline-images',
       setup(builder) {
+        // Review includes hidden slides, so indexing needs only the slide order.
+        // Defer inflating each slide XML until renderSlide actually requests it.
+        builder.onLoad({ filter: /ooxml-pages[\\/]dist[\\/]pptx[\\/]slide\.js$/ }, async ({ path }) => {
+          const input = await readFile(path, 'utf8')
+          const contents = input.replace(
+            /const doc = await pkg\.xml\(rel\.target\);\s+if \(!doc\)\s+continue;\s+slides\.push\(\{ part: rel\.target, hidden: [^\n]+/,
+            'if (pkg.has(rel.target)) slides.push({ part: rel.target });',
+          )
+          if (contents === input) throw Error('Review lazy slide indexing')
+          return { contents }
+        })
         // Blob URLs cannot be loaded inside a serialized SVG or under the plugin CSP.
         builder.onLoad(
           { filter: /ooxml-pages[\\/]dist[\\/](pptx[\\/]env|docx[\\/]media)\.js$/ },

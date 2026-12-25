@@ -4,7 +4,7 @@
   "name": "Document Review",
   "repository": "https://github.com/xuny-2718/orca-document-review",
   "description": "Select text or draw a box in Word and PowerPoint files. Ask AI to edit a copy. 在 Word 和 PPT 中划词或框选，添加批注，让 AI 修改副本。",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "license": "MIT",
   "engines": { "orca": ">=1.4.317" },
   "pluginApi": 1,

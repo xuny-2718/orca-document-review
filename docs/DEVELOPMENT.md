@@ -29,6 +29,7 @@ node tests/portable.mjs --failure
 node tests/portable.mjs --office
 .\.venv\Scripts\python.exe tests/stress.py
 node tests/portable.mjs --stress
+node tests/portable.mjs --office --stress
 node tests/bridge.mjs
 node tests/bridge.mjs '演示 示例.pptx' --crops
 node tests/bridge.mjs '原生图表测试.pptx'
@@ -37,6 +38,8 @@ node tests/bridge.mjs '原生图表测试.pptx'
 构建脚本将通用渲染器和许可打包到 plugin/ooxml.mjs，使用浏览器原生解压，内嵌图片供离线截图使用。portable.mjs 在无界面 Edge 中测试首次使用、组件故障和双模式切换。仅 --office 需要本机 Office。
 
 压力测试使用 100 页 Word 和 100 张幻灯片，含 4K 图片。记录首屏、逐页加载时间、保留页面数与 JS 堆内存（不含图像解码及 GPU 内存）。
+
+同时指定 `--office --stress` 可分别测量点击到只读首屏、Office 批注就绪的耗时，并验证从第 1 页跳到第 73 页只生成两张高清图。Office 使用本机管道复用只读文档，空闲 45 秒后关闭。旧版缓存仍可读取。
 
 最后三项需要运行中的 Orca、对应开发目录已加载并聚焦本项目。fixtures.py 会重建 .test 内的合成样稿。使用 --crops 可验证单条和多条批注的目标文件、清单和截图。测试使用模拟发送回执，不调用 AI。测试产物、Office 文档、预览和虚拟环境不纳入版本管理。
 

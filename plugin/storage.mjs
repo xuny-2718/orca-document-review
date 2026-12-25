@@ -3,7 +3,7 @@ import { readdir, lstat, readFile, writeFile, unlink, mkdir, rmdir, realpath } f
 
 const hashName = /^[0-9a-f]{64}$/
 const preview =
-  /^(document\.pdf|sizes\.json|(?:deck|shapes)-v\d+\.json|\d+\.(?:png|(?:slide|layout)-v\d+\.json))$/
+  /^(document\.pdf|sizes\.json|(?:deck|shapes|pages)-v\d+\.json|\d+\.(?:png|jpg|(?:slide|layout)-v\d+\.json))$/
 const attachment = /^(review\.json|\d+\.(?:txt|png))$/
 const days = [0, 7, 30, 90]
 const day = 86400000

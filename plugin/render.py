@@ -1,10 +1,10 @@
 """Local Office fixed-layout export, PDFium text geometry and review crops."""
 import base64
 import ctypes
+from contextlib import contextmanager
 import json
 import math
 from io import BytesIO
-import os
 import posixpath
 import sys
 import xml.etree.ElementTree as ET
@@ -28,7 +28,7 @@ def shape_rect(shape, width, height):
         return [round(v, 6) for v in (x, y, rw, rh)]
 
 
-def merged_tables(source):
+def merged_tables(source, number=None):
     # PowerPoint COM exposes row/column sizes but not reliable merged cell bounds.
     # Match slide IDs via relationships: slide filenames need not follow display order.
     slides = {}
@@ -38,7 +38,8 @@ def merged_tables(source):
             targets = {r.get("Id"): r.get("Target") for r in rels
                        if r.get("Type", "").endswith("/slide") and r.get("TargetMode") != "External"}
             presentation = ET.fromstring(deck.read("ppt/presentation.xml"))
-            for slide in presentation.findall("{*}sldIdLst/{*}sldId"):
+            order = presentation.findall("{*}sldIdLst/{*}sldId")
+            for slide in order if number is None else order[number - 1:number]:
                 rid = next((v for k, v in slide.attrib.items() if k.endswith("}id")), None)
                 if rid not in targets:
                     continue
@@ -91,32 +92,31 @@ def shape_parts(shape, width, height, tables):
             y += row_height
 
 
-def slide_regions(doc, merges):
+def slide_regions(doc, merges, number):
     from pywintypes import com_error
 
     width, height = doc.PageSetup.SlideWidth, doc.PageSetup.SlideHeight
-    slides = []
-    for slide in doc.Slides:
-        regions = []
-        tables = merges.get(slide.SlideID, {}) if merges else {}
-        for shape in slide.Shapes:
-            try:
-                if not shape.Visible:
-                    continue
-                rect = shape_rect(shape, width, height)
-                if not rect or rect[2] * rect[3] > .94:
-                    continue
-                kind = 'chart' if shape.HasChart else 'picture' if shape.Type in (11, 13) else 'shape'
-                item = dict(rect=rect, kind=kind, parts=[])
-                regions.append(item)
-                item['parts'] = [r for r in shape_parts(shape, width, height, tables) if r and r != rect]
-            except (com_error, AttributeError, TypeError):
+    slide = doc.Slides(number)
+    regions = []
+    tables = merges.get(slide.SlideID, {}) if merges else {}
+    for shape in slide.Shapes:
+        try:
+            if not shape.Visible:
                 continue
-        slides.append(regions)
-    return slides
+            rect = shape_rect(shape, width, height)
+            if not rect or rect[2] * rect[3] > .94:
+                continue
+            kind = 'chart' if shape.HasChart else 'picture' if shape.Type in (11, 13) else 'shape'
+            item = dict(rect=rect, kind=kind, parts=[])
+            regions.append(item)
+            item['parts'] = [r for r in shape_parts(shape, width, height, tables) if r and r != rect]
+        except (com_error, AttributeError, TypeError):
+            continue
+    return regions
 
 
-def export(source, target):
+@contextmanager
+def open_document(source):
     from win32com.client import DispatchEx
     from pywintypes import com_error
 
@@ -136,41 +136,44 @@ def export(source, target):
                                          Visible=False, ConfirmConversions=False, PasswordDocument=" ")
             finally:
                 options.UpdateLinksAtOpen = old_links
-            doc.ExportAsFixedFormat(str(target), 17)
+            yield doc, doc.ComputeStatistics(2)
         else:
             # PowerPoint may share an existing application. Never quit it.
             doc = app.Presentations.Open(str(source), ReadOnly=True, Untitled=True, WithWindow=False)
-            doc.PrintOptions.PrintHiddenSlides = -1
-            try:
-                slides = slide_regions(doc, merged_tables(source))
-            except (com_error, AttributeError):
-                slides = []
-            doc.SaveAs(str(target), 32)
-            return slides
+            app.AutomationSecurity = previous
+            yield doc, doc.Slides.Count
     finally:
         if word:
             try:
                 app.Quit(False)
             except (com_error, AttributeError):
-                if not target.is_file():
-                    raise
+                pass
         else:
-            app.AutomationSecurity = previous
-            if doc is not None:
+            if doc is None:
+                app.AutomationSecurity = previous
+            else:
                 doc.Close()
 
 
-def pages(source, folder):
-    pdf = folder / "document.pdf"
-    regions = folder / "shapes-v5.json"
-    if not pdf.exists() or (source.suffix.lower() == ".pptx" and not regions.exists()):
-        temp = folder / (uuid.uuid4().hex + ".pdf")
-        slides = export(source, temp)
-        os.replace(temp, pdf)
-        if slides is not None:
-            regions.write_text(json.dumps(slides), encoding="utf-8")
-    with pdfium.PdfDocument(pdf) as document:
-        return [list(document.get_page_size(i)) for i in range(len(document))]
+def export_page(doc, source, folder, number):
+    pdf = folder / (uuid.uuid4().hex + ".pdf")
+    items = None
+    try:
+        if source.suffix.lower() == ".docx":
+            doc.ExportAsFixedFormat(str(pdf), 17, False, 0, 3, number, number)
+        else:
+            # Set ppPrintSlideRange before Add. Otherwise some PowerPoint builds
+            # silently export the entire deck, even with an explicit PrintRange.
+            options = doc.PrintOptions
+            options.RangeType = 4
+            ranges = options.Ranges
+            ranges.ClearAll()
+            ranges.Add(number, number)
+            doc.ExportAsFixedFormat(str(pdf), 2, 2, 0, 1, 1, -1, ranges.Item(1), 4)
+            items = slide_regions(doc, merged_tables(source, number), number)
+        return render(folder, number, pdf, items)
+    finally:
+        pdf.unlink(missing_ok=True)
 
 
 def graphic_regions(page, width, height):
@@ -281,16 +284,18 @@ def formula_regions(glyphs, width, height):
             for bounds, symbols in groups]
 
 
-def render(folder, number):
-    with pdfium.PdfDocument(folder / "document.pdf") as document:
-        page = document[number - 1]
+def render(folder, number, pdf=None, items=None):
+    with pdfium.PdfDocument(pdf or folder / "document.pdf") as document:
+        if pdf and len(document) != 1:
+            raise ValueError("Office did not export the requested page")
+        page = document[0 if pdf else number - 1]
         width, height = page.get_size()
         bitmap = page.render(scale=min(1900 / max(width, height), 4))
         image = bitmap.to_pil().convert("RGB")
         image.save(folder / f"{number}.png")
         text = page.get_textpage()
         regions = folder / "shapes-v5.json"
-        is_deck = regions.exists()
+        is_deck = items is not None if pdf else regions.exists()
         chars, glyphs = [], []
         font = ctypes.create_string_buffer(128)
         for i in range(text.count_chars()):
@@ -318,9 +323,10 @@ def render(folder, number):
                     left / width, 1 - top / height, (right - left) / width, (top - bottom) / height)]])
         formulas = formula_regions(glyphs, width, height)
         if is_deck:
-            slides = json.loads(regions.read_text("utf-8"))
-            if len(slides) == len(document) and slides[number - 1]:
-                items = slides[number - 1]
+            if not pdf:
+                slides = json.loads(regions.read_text("utf-8"))
+                items = slides[number - 1] if len(slides) == len(document) else []
+            if items:
                 graphics = graphic_regions(page, width, height) if any(
                     item['kind'] == 'chart' for item in items) else []
                 for item in items:
@@ -328,15 +334,15 @@ def render(folder, number):
                         item['parts'] = chart_parts(item['rect'], graphics)
                     elif item['kind'] == 'picture':
                         item['parts'] = picture_parts(image, item['rect'])
-                return dict(chars=chars, formulas=formulas, native=True, objects=[item['rect'] for item in items],
+                return dict(size=[width, height], chars=chars, formulas=formulas, native=True, objects=[item['rect'] for item in items],
                             kinds=[item['kind'] for item in items], parts=[item['parts'] for item in items])
-        return dict(chars=chars, formulas=formulas, objects=graphic_regions(page, width, height))
+        return dict(size=[width, height], chars=chars, formulas=formulas, objects=graphic_regions(page, width, height))
 
 
-def thumbnails(folder, start):
+def thumbnails(folder, start, count=12):
     images = []
     with pdfium.PdfDocument(folder / "document.pdf") as document:
-        for i in range(start - 1, min(start - 1 + 12, len(document))):
+        for i in range(start - 1, min(start - 1 + count, len(document))):
             page = document[i]
             bitmap = page.render(scale=192 / max(page.get_size()))
             stream = BytesIO()
@@ -388,14 +394,32 @@ def crops(folder, batch, selection=None):
                 crop.save(batch / name)
 
 
+def serve(source, folder):
+    # Only the local worker can write this pipe. EOF closes the read-only document.
+    with open_document(source) as (doc, count):
+        for line in sys.stdin:
+            request = json.loads(line)
+            number = min(count, max(1, request["page"]))
+            if request.get("thumb"):
+                width = 192
+                height = round(width * doc.PageSetup.SlideHeight / doc.PageSetup.SlideWidth)
+                doc.Slides(number).Export(str(folder / f"{number}.jpg"), "JPG", width, height)
+                result = True
+            else:
+                geometry = export_page(doc, source, folder, number)
+                result = dict(count=count, page=number, geometry=geometry)
+            print(json.dumps(result, ensure_ascii=True, separators=(",", ":")), flush=True)
+
+
 if __name__ == "__main__":
     action, first, second, *extra = sys.argv[1:]
-    if action == "export":
-        result = pages(Path(first), Path(second))
+    if action == "serve":
+        serve(Path(first), Path(second))
+        sys.exit(0)
     elif action == "page":
         result = render(Path(first), int(second))
     elif action == "thumbs":
-        result = thumbnails(Path(first), int(second))
+        result = thumbnails(Path(first), int(second), int(extra[0]) if extra else 12)
     elif action == "crop":
         result = crops(Path(first), Path(second), json.loads(extra[0]) if extra else None)
     print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))

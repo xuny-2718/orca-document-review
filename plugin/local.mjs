@@ -1,4 +1,5 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { createInterface } from 'node:readline'
 import { existsSync, readFileSync } from 'node:fs'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
@@ -178,6 +179,64 @@ export async function reviewKey(call = orca) {
   const manifest = JSON.parse(await readFile(path.join(root, 'orca-plugin.json'), 'utf8'))
   const owner = new URL(manifest.repository).pathname.split('/')[1]
   return owner + '.' + manifest.id
+}
+
+// Keep one read-only Office document warm across page turns. No server or
+// listening socket. Closing stdin also closes Office when the worker exits.
+let session, idle
+let queue = Promise.resolve()
+function closeOffice() {
+  clearTimeout(idle)
+  session?.child.stdin.end()
+  session = null
+}
+function startOffice({ file, cache }) {
+  const child = spawn(python, ['-I', '-B', path.join(here, 'render.py'), 'serve', file, cache], {
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'ignore'],
+  })
+  const lines = createInterface({ input: child.stdout })
+  const stop = () => {
+    if (session?.child === child) closeOffice()
+    lines.close()
+  }
+  child.on('error', stop)
+  child.stdin.on('error', stop)
+  child.on('close', stop)
+  return { child, cache, lines: lines[Symbol.asyncIterator]() }
+}
+async function requestOffice(doc, page, thumb) {
+  clearTimeout(idle)
+  if (session?.cache !== doc.cache) {
+    closeOffice()
+    await verified(doc.root, doc.file, doc.digest)
+    session = startOffice(doc)
+  }
+  const { child, lines } = session
+  child.ref()
+  child.stdout.ref()
+  const timeout = setTimeout(() => child.kill(), 95000)
+  try {
+    child.stdin.write(JSON.stringify({ page, thumb }) + '\n')
+    const line = await lines.next()
+    if (line.done) throw Error('Office 未能导出此页，请重新加载')
+    return JSON.parse(line.value)
+  } catch (e) {
+    closeOffice()
+    throw e
+  } finally {
+    clearTimeout(timeout)
+    child.unref()
+    child.stdout.unref()
+    child.stdin.unref()
+    idle = setTimeout(closeOffice, 45000)
+    idle.unref()
+  }
+}
+export function officePage(doc, page, thumb = false) {
+  const run = queue.then(() => requestOffice(doc, page, thumb))
+  queue = run.catch(() => {})
+  return run
 }
 
 export async function office(...args) {

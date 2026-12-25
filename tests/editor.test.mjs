@@ -33,7 +33,14 @@ async function setup(entry) {
       this.fn = fn
     }
     observe(target) {
-      this.fn([{ target, isIntersecting: true }])
+      const enter = () => this.fn([{ target, isIntersecting: true }])
+      if (!target.hidden) return enter()
+      const observer = new window.MutationObserver(() => {
+        if (target.hidden) return
+        observer.disconnect()
+        enter()
+      })
+      observer.observe(target, { attributeFilter: ['hidden'] })
     }
     unobserve() {}
     disconnect() {}
@@ -427,7 +434,8 @@ test('right panel keeps chat separate, tracks files and ignores terminal-only ch
           case 'draft':
             return true
           case 'thumbs':
-            return ['AA==', 'AQ==']
+            assert.equal(input.single, true)
+            return [input.start === 1 ? 'AA==' : 'AQ==']
           case 'version':
             return version
           case 'chats':
@@ -517,6 +525,9 @@ test('right panel keeps chat separate, tracks files and ignores terminal-only ch
   assert.equal($('pages').lastChild.hidden, true)
   const second = $('pages').lastChild
   assert.match(second.firstChild.src, /jpeg;base64,AQ==/)
+  assert.ok(failOnce, 'hidden slide must not request a full render')
+  $('next').click()
+  await flush()
   assert.equal(second.getAttribute('aria-busy'), 'true')
   releasePage()
   await flush()
@@ -527,6 +538,7 @@ test('right panel keeps chat separate, tracks files and ignores terminal-only ch
   assert.equal(second.hasAttribute('aria-busy'), false)
   assert.match(second.firstChild.src, /png;base64,AA==/)
   assert.ok(second.querySelector('.marks'))
+  $('prev').click()
   const title = $('pages').firstChild
   const point = { button: 0, pointerId: 1, target: title, clientX: 230, clientY: 150 }
   const detail = { ...point, clientX: 460 }

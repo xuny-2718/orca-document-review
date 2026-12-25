@@ -179,6 +179,17 @@ main {
   outline: none;
   overflow-anchor: none;
 }
+#quickPreview {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  padding: 12px 18px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--fg) 6%, var(--bg));
+  cursor: progress;
+}
 #pages {
   display: flex;
   align-items: center;

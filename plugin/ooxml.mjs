@@ -18543,10 +18543,7 @@ async function loadDeck(file, progress) {
     const rel = rels.get(relAttr(id, "id") ?? "");
     if (!rel || rel.external)
       continue;
-    const doc = await pkg.xml(rel.target);
-    if (!doc)
-      continue;
-    slides.push({ part: rel.target, hidden: attr(doc.documentElement, "show") === "0" });
+    if (pkg.has(rel.target)) slides.push({ part: rel.target });
   }
   const size = child(pres, "sldSz");
   const tableStyles = /* @__PURE__ */ new Map();

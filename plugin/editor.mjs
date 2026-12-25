@@ -204,6 +204,7 @@ const search = setupSearch({
 })
 function setupSlides(count, ratio, key) {
   thumbObserver?.disconnect()
+  delete slides.dataset.observed
   slides.replaceChildren()
   slide = 0
   aspect = ratio
@@ -224,7 +225,7 @@ function setupSlides(count, ratio, key) {
           () =>
             portable
               ? portable.page(start, true).then(({ image }) => [image])
-              : rpc('thumbs', { start }, key),
+              : rpc('thumbs', { start, single: true }, key),
           -1,
           key,
         )
@@ -245,7 +246,7 @@ function setupSlides(count, ratio, key) {
           })
       }
     },
-    { root: slides, rootMargin: '160px' },
+    { root: slides },
   )
   for (let i = 1; i <= count; i++) {
     const b = button(i, () => turn(i))
@@ -255,8 +256,7 @@ function setupSlides(count, ratio, key) {
     img.style.aspectRatio = ratio
     b.append(img)
     slides.append(b)
-    b.dataset.start = portable ? i : 1 + Math.floor((i - 1) / 12) * 12
-    thumbObserver.observe(b)
+    b.dataset.start = i
   }
 }
 function turn(n) {
@@ -826,6 +826,10 @@ async function showPage(el, key) {
     el.replaceChildren(retry)
   } finally {
     el.removeAttribute('aria-busy')
+    if (key === token && !slides.hidden && !slides.hasAttribute('data-observed')) {
+      slides.dataset.observed = ''
+      for (const item of slides.children) thumbObserver.observe(item)
+    }
   }
 }
 async function officePage(page, key) {
@@ -849,6 +853,7 @@ async function loadPage(el, key) {
   img.src = 'data:image/png;base64,' + image
   await img.decode()
   if (key !== token || el.parentNode !== pages) return
+  if (result.size) el.style.aspectRatio = result.size.join('/')
   el.replaceChildren(img, element('div', null, 'marks'))
   pageText.set(el, chars)
   comparePictures(img, page)
@@ -957,12 +962,56 @@ function showFilename(path) {
   $('filename').title = path
 }
 
-async function openFile(path, gen, pos, changed, bytes, renderer = null) {
+// Office can spend several seconds just starting. Never bind selections or
+// restore notes on the temporary page: pagination may differ from Office.
+async function openLayout(path, gen, page, bytes, mode, size) {
+  const key = token
+  let waiting = true,
+    temporary
+  const current = () => waiting && gen === generation && key === token
+  async function preview() {
+    const { portableView } = await import('./portable.mjs')
+    if (!current()) return
+    const blob = bytes ? new Blob([bytes]) : await getSource(key, current)
+    if (!current()) return
+    const view = await portableView(blob, /\.pptx$/i.test(path))
+    try {
+      if (!current() || !view.sizes[page - 1]) return
+      const { host, close } = await view.preview(page)
+      if (!current()) return close()
+      temporary = () => {
+        host.remove()
+        close()
+        view.close()
+      }
+      host.id = 'quickPreview'
+      viewport.parentElement.append(host)
+      notice('只读预览 · Office 正在排版，完成后即可批注')
+    } finally {
+      if (!temporary) view.close()
+    }
+  }
+  const opening = rpc('open', { file: path, mode, hasSource: !!bytes, page })
+  // Let cached layouts win without introducing a fixed delay on cold opens.
+  if (mode !== 'portable' && path !== file && (bytes || size <= 16 * 1024 * 1024))
+    requestAnimationFrame(() => {
+      if (current()) preview().catch(() => {})
+    })
+  try {
+    return await opening
+  } finally {
+    waiting = false
+    temporary?.()
+  }
+}
+
+async function openFile(path, gen, pos, changed, bytes, renderer = null, size = bytes?.byteLength) {
   if (gen !== generation) return
   $('dialog').close()
   showFilename(path)
   notice('正在排版…')
-  const data = await rpc('open', { file: path, mode: renderer, hasSource: !!bytes })
+  $('quickPreview')?.remove()
+  const data = await openLayout(path, gen, pos[0], bytes, renderer, size)
   if (gen !== generation) return
   if (data.segmented) {
     let raw = ''
@@ -1011,34 +1060,29 @@ async function openFile(path, gen, pos, changed, bytes, renderer = null) {
   notes = data.notes
   observer?.disconnect()
   const key = token
+  const visible = new Set()
   observer = new IntersectionObserver(
     (entries) => {
-      for (const entry of entries)
-        if (entry.isIntersecting) {
-          observer.unobserve(entry.target)
-          const target = entry.target
-          schedule(
-            async () => {
-              if (target.parentNode !== pages) return
-              if (
-                target.hidden &&
-                slide &&
-                +target.dataset.page !== slide &&
-                target.isConnected &&
-                pages.childElementCount > 8
-              ) {
-                observer.observe(target)
-                return
-              }
-              await showPage(target, key)
-              if (token === key) releaseDistantPages()
-            },
-            +target.dataset.page === slide ? 2 : 1,
-            key,
-          )
+      for (const { target, isIntersecting } of entries) {
+        if (!isIntersecting) {
+          visible.delete(target)
+          continue
         }
+        visible.add(target)
+        schedule(
+          async () => {
+            // A queued page may have scrolled out of view before its turn.
+            if (target.parentNode !== pages || !visible.delete(target)) return
+            observer.unobserve(target)
+            await showPage(target, key)
+            if (token === key) releaseDistantPages()
+          },
+          +target.dataset.page === slide ? 2 : 1,
+          key,
+        )
+      }
     },
-    { root: viewport, rootMargin: '500px' },
+    { root: viewport },
   )
   pages.replaceChildren()
   const [w, h] = data.sizes[0]
@@ -1483,16 +1527,17 @@ document.addEventListener('pointerdown', (e) => {
   )
     destination(false)
 })
-async function getSource(key) {
+function decodeSource(data) {
+  return Uint8Array.fromBase64
+    ? Uint8Array.fromBase64(data)
+    : Uint8Array.from(atob(data), (c) => c.charCodeAt(0))
+}
+async function getSource(key, current = () => true) {
   const chunks = []
   for (let part = 0; ; part++) {
     const result = await rpc('source', { part }, key)
-    if (token !== key) throw Error('文档已切换')
-    chunks.push(
-      Uint8Array.fromBase64
-        ? Uint8Array.fromBase64(result.data)
-        : Uint8Array.from(atob(result.data), (c) => c.charCodeAt(0)),
-    )
+    if (token !== key || !current()) throw Error('文档已切换')
+    chunks.push(decodeSource(result.data))
     if (!result.more) return new Blob(chunks)
   }
 }
@@ -1657,13 +1702,14 @@ async function openSide(path, force = false, keepPosition = false, renderer = nu
   cancel()
   try {
     await saveQueue
-    const found = await rpc('choose', { file: path })
+    const found = await rpc('choose', { file: path, includeSource: true })
     if (gen !== generation) return
     const changed = same && digest !== found.digest
     token = found.token
     digest = found.digest
     if (!same && !keepPosition) zoom = 1
-    await openFile(path, gen, pos, changed, null, renderer)
+    const bytes = found.source ? decodeSource(found.source) : null
+    await openFile(path, gen, pos, changed, bytes, renderer, found.size)
     if (gen === generation && !same) {
       if (review?.source !== file) revision = null
       comparisons = comparisons.filter((item) => item.file === file)
@@ -1748,6 +1794,7 @@ else {
     }
     workspaceId = current
     generation++
+    $('quickPreview')?.remove()
     openingPath = null
     portable?.close()
     portable = null

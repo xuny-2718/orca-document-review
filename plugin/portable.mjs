@@ -139,7 +139,9 @@ function geometry(page) {
   }
 }
 
-async function draw(doc, index, size, thumb, textOnly = false) {
+async function draw(doc, index, size, mode) {
+  const thumb = mode === 'thumb'
+  const preview = mode === 'preview'
   const host = document.createElement('div')
   host.style.cssText =
     'all:initial;position:fixed;top:0;left:0;opacity:0;pointer-events:none;contain:strict'
@@ -157,10 +159,22 @@ async function draw(doc, index, size, thumb, textOnly = false) {
       if (math.closest('.pptx-p').textContent.trim() === math.textContent.trim())
         math.style.mathStyle = 'normal'
     }
+    const { width, height } = size
+    if (preview) {
+      // Show the isolated page itself. No character measurement, SVG copy,
+      // second image decode or canvas encoding on the first-paint path.
+      host.style.cssText = ''
+      host.inert = true
+      const fit = new ResizeObserver(([{ contentRect: rect }]) => {
+        const scale = Math.min(rect.width / width, rect.height / height)
+        page.style.transform = 'scale(' + scale + ')'
+      })
+      fit.observe(host)
+      return { host, close: () => fit.disconnect() }
+    }
     await document.fonts.ready
     const detail = thumb ? {} : geometry(page)
-    if (textOnly) return detail.chars
-    const { width, height } = size
+    if (mode === 'text') return detail.chars
     const scale = thumb ? Math.min(256 / width, 240 / height) : Math.min(2, 4096 / width, 4096 / height)
     const canvas = document.createElement('canvas')
     canvas.width = Math.max(1, Math.round(width * scale))
@@ -204,8 +218,9 @@ export async function portableView(blob, deck) {
   }
   return {
     sizes: pages.map((p) => [p.width * 0.75, p.height * 0.75]),
-    text: (n) => draw(doc, n - 1, pages[n - 1], false, true),
-    page: (n, thumb = false) => draw(doc, n - 1, pages[n - 1], thumb),
+    preview: (n) => draw(doc, n - 1, pages[n - 1], 'preview'),
+    text: (n) => draw(doc, n - 1, pages[n - 1], 'text'),
+    page: (n, thumb = false) => draw(doc, n - 1, pages[n - 1], thumb ? 'thumb' : 'page'),
     close: () => doc.close(),
   }
 }

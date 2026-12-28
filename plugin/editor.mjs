@@ -80,13 +80,15 @@ async function rpc(name, args = {}, key = token) {
       const id = crypto.randomUUID()
       for (let offset = 0; offset < data.length; offset += 12000)
         await rpc('notesPart', { id, offset, chunk: data.slice(offset, offset + 12000) }, key)
-      args = { ...args, notes: undefined, notesRef: id }
+      args = { ...args, notesRef: id }
+      delete args.notes
     }
   }
   const input = { ...args, token: key ?? null }
   if (file && key === token && name !== 'find' && name !== 'open')
     input.resume = { file, digest, ...(portable ? { pages: portable.sizes.length } : {}) }
-  return orca.plugin.request(name, input, { timeoutMs: 115000 })
+  // The host accepts JSON values only, including inside optional anchor metadata.
+  return orca.plugin.request(name, JSON.parse(JSON.stringify(input)), { timeoutMs: 115000 })
 }
 const element = (tag, text, cls) => {
   const el = document.createElement(tag)

@@ -534,7 +534,14 @@ function paint(onlyPage) {
     layer.replaceChildren()
     search.marks(layer, highlight)
   }
-  const region = review?.state === 'review' && review.notes[reviewIndex]
+  // Review coordinates belong to the original layout. A revision may have
+  // different text or objects at exactly the same position.
+  const region =
+    review?.state === 'review' &&
+    file === review.source &&
+    digest === review.digest &&
+    !!portable === review.portable &&
+    review.notes[reviewIndex]
   if (region && !pending)
     for (const part of region.segments || [region]) {
       const layer = pages.children[part.page - 1]?.querySelector('.marks')

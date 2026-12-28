@@ -49,6 +49,65 @@ async function setup(entry) {
   return { window, document, $ }
 }
 
+test('omit unresolved Word anchors and keep unique matches', async (t) => {
+  const xml = '<body><p><t>Title</t></p><p><t>Title</t></p><p><t>Unique</t></p></body>'
+  const { window } = new JSDOM(xml, { contentType: 'application/xml' })
+  const previous = globalThis.DOMParser
+  globalThis.DOMParser = window.DOMParser
+  t.after(() => {
+    if (previous === undefined) delete globalThis.DOMParser
+    else globalThis.DOMParser = previous
+    window.close()
+  })
+  const { Package } = await import('../plugin/ooxml.mjs')
+  const { locateNotes } = await import('../plugin/anchors.mjs')
+  t.mock.method(Package, 'open', async () => ({ xml: async () => window.document, close() {} }))
+  const notes = [
+    { kind: 'text', quote: 'Missing' },
+    { kind: 'area', quote: '' },
+    { kind: 'text', quote: 'Title' },
+    { kind: 'text', quote: 'Unique' },
+  ]
+  const result = await locateNotes(new Blob(), false, notes)
+  for (const note of result.slice(0, 3)) assert.equal(Object.hasOwn(note, 'anchor'), false)
+  assert.deepEqual(result[3].anchor, { paragraph: 3, nonspaceOffset: 0 })
+})
+
+test('send JSON-only requests for inline and chunked notes', async () => {
+  const { $ } = await setup('index.html')
+  const parts = []
+  const submissions = []
+  let change, notes
+  globalThis.orca = {
+    document: { onDidChange: (fn) => (change = fn) },
+    plugin: {
+      on() {},
+      async request(name, input) {
+        if (name === 'find') return { token: 'sample', matches: ['sample.docx'] }
+        if (name === 'open') return { sizes: [[600, 600]], notes }
+        if (name === 'page') return { data: '{"chars":[],"objects":[],"image":"AA=="}' }
+        if (name === 'notesPart') parts.push(input)
+        if (name === 'submit') submissions.push(input)
+        return true
+      },
+    },
+  }
+  await import('../plugin/editor.mjs?json')
+  for (const size of [1, 50000]) {
+    const note = { id: 'sample', page: 1, rect: [0, 0, 0.1, 0.1], kind: 'text', quote: 'Sample' }
+    notes = [{ ...note, comment: 'x'.repeat(size), anchor: { formula: 1, expression: undefined } }]
+    await change({ fileType: 'docx', content: { bytes: new Uint32Array([size]).buffer } })
+    await $('current').onclick()
+  }
+  assert.equal(submissions.length, 2)
+  for (const input of [...parts, ...submissions])
+    assert.deepEqual(input, JSON.parse(JSON.stringify(input)))
+  assert.deepEqual(submissions[0].notes[0].anchor, { formula: 1 })
+  assert.equal(Object.hasOwn(submissions[1], 'notes'), false)
+  assert.ok(parts.length > 1 && parts.every((part) => part.id === submissions[1].notesRef))
+  assert.equal(parts.map((part) => part.chunk).join(''), JSON.stringify(notes))
+})
+
 test('editor drag, cross-page draft, edit, delete, delivery error and auto-refresh', async (t) => {
   const { window, document, $ } = await setup('index.html')
   let change,

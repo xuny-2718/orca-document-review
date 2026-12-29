@@ -229,7 +229,12 @@ export async function locateNotes(blob, deck, notes) {
   const pkg = await Package.open(blob)
   try {
     const locate = deck ? await slideIndex(pkg) : wordIndex(await pkg.xml('word/document.xml'))
-    return await Promise.all(notes.map(async (n) => ({ ...n, anchor: await locate(n) })))
+    return await Promise.all(
+      notes.map(async (n) => {
+        const anchor = await locate(n)
+        return anchor === undefined ? n : { ...n, anchor }
+      }),
+    )
   } finally {
     pkg.close()
   }
